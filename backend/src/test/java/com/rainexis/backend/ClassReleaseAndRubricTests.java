@@ -9,6 +9,7 @@ import com.rainexis.backend.service.business.AiScoringService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.*;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -23,7 +24,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@SpringBootTest(properties = {
+@SpringBootTest(useMainMethod = SpringBootTest.UseMainMethod.ALWAYS, properties = {
         "spring.datasource.url=jdbc:h2:mem:class_release;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1",
         "spring.datasource.driver-class-name=org.h2.Driver", "spring.datasource.username=sa", "spring.datasource.password=",
         "app.ai.dispatcher-enabled=false", "APP_ENV_FILE=${java.io.tmpdir}/class-release-empty.env"
@@ -77,6 +78,38 @@ class ClassReleaseAndRubricTests {
         return new LinkedHashMap<>(Map.of("title", UUID.randomUUID().toString(), "classNames", List.of(classA, classB),
                 "published", published, "teacherReleaseRequired", true, "rubricTemplateId", template.path("id").asLong(),
                 "selectedRubricItemIds", List.of(template.path("items").get(0).path("id").asLong())));
+    }
+
+    @Test void beijingStartTimeIsHiddenInUtcAndVisibleWithApplicationTimeZone() throws Exception {
+        // 即使 JVM 以 UTC 启动，生产入口也必须在 Spring 启动前统一业务时区。
+        assertThat(ZoneId.systemDefault()).isEqualTo(ZoneId.of(BackendApplication.APP_TIME_ZONE));
+        TimeZone original = TimeZone.getDefault();
+        LocalDateTime beijingNow = LocalDateTime.now(ZoneId.of("Asia/Shanghai"));
+        try {
+            // 复现客户数据：前端提交北京时间，旧后端却使用 UTC 的 LocalDateTime.now()。
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+            long masterId = postJson("/api/v1/assignments", admin, masterPayload(true)).path("id").asLong();
+            long childId = postJson("/api/v1/assignments/" + masterId + "/class-release", teacherA, Map.of(
+                    "className", classA, "startTime", beijingNow.minusMinutes(1).toString(),
+                    "endTime", beijingNow.plusDays(2).toString())).path("id").asLong();
+            mvc.perform(get("/api/v1/assignments").header("Authorization", teacherA))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data[?(@.id == " + childId + ")].status").value("published"));
+            mvc.perform(get("/api/v1/assignments").header("Authorization", studentA))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data[?(@.id == " + childId + ")]").isEmpty());
+
+            TimeZone.setDefault(TimeZone.getTimeZone(BackendApplication.APP_TIME_ZONE));
+            mvc.perform(get("/api/v1/assignments").header("Authorization", studentA))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data[?(@.id == " + childId + ")].className").value(classA))
+                    .andExpect(jsonPath("$.data[?(@.id == " + masterId + ")]").isEmpty());
+            mvc.perform(get("/api/v1/assignments").header("Authorization", studentB))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data[?(@.id == " + childId + ")]").isEmpty());
+        } finally {
+            TimeZone.setDefault(original);
+        }
     }
 
     @Test void adminCanPublishSelectedOwnClassesAtomicallyWithTheMaster() throws Exception {
