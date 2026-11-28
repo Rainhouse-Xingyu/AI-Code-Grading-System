@@ -71,6 +71,10 @@ public class TeacherReviewApiController {
         review.setTeacherId(AuthContext.get().id());
         review.setCreatedAt(LocalDateTime.now());
         BigDecimal finalScore = request.finalScore() == null ? scoreFromModifiedJson(request.modifiedJson(), report.getTotalScore()) : request.finalScore();
+        if (finalScore == null || finalScore.compareTo(BigDecimal.ZERO) < 0
+                || finalScore.compareTo(BigDecimal.valueOf(100)) > 0) {
+            throw BusinessException.badRequest("复核总分必须在 0-100 之间");
+        }
         review.setFinalScore(finalScore);
         review.setFinalComment(request.finalComment());
         review.setModifiedJson(request.modifiedJson());

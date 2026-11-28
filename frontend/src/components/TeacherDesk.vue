@@ -253,7 +253,7 @@
                       <el-option
                         v-for="assignment in operationalAssignments"
                         :key="assignment.id"
-                        :label="`${assignment.title || '未命名作业'}${assignment.status === 'draft' ? '（草稿）' : ''}`"
+                        :label="assignmentOptionLabel(assignment)"
                         :value="assignment.id"
                       />
                     </el-select>
@@ -552,7 +552,7 @@
                     <el-option
                       v-for="assignment in operationalAssignments"
                       :key="assignment.id"
-                      :label="assignment.title"
+                      :label="assignmentOptionLabel(assignment)"
                       :value="assignment.id"
                     />
                   </el-select>
@@ -649,7 +649,7 @@
                     <el-option
                       v-for="assignment in operationalAssignments"
                       :key="assignment.id"
-                      :label="assignment.title"
+                      :label="assignmentOptionLabel(assignment)"
                       :value="assignment.id"
                     />
                   </el-select>
@@ -723,7 +723,7 @@
                   </el-form>
                   <div class="review-primary-actions">
                     <el-button @click="saveReview">保存复核</el-button>
-                    <el-button type="primary" @click="publishGrades">{{ publishButtonText }}</el-button>
+                    <el-button type="primary" @click="publishGrades()">{{ publishButtonText }}</el-button>
                   </div>
                   <div class="review-destructive-action destructive-zone">
                     <span>已发布成绩需要修正时，可先撤回再编辑。</span>
@@ -1191,6 +1191,7 @@ import { scoringMethodLabel } from "../JS/rubric.js";
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { messageOf } from "../JS/api.js";
+import { assignmentClassNames, assignmentOptionLabel, availableAssignmentId, normalizedClassNames } from "../JS/assignment.js";
 import { renderMarkdown } from "../JS/markdown.js";
 import "../CSS/teacher-workflow-pages.css";
 import MetricCard from "./MetricCard.vue";
@@ -1529,10 +1530,8 @@ async function refreshAssignments() {
     const nextAssignments = await props.api.get(`/api/v1/assignments${query}`);
     if (requestId !== assignmentRequestId || !sameEntityId(selectedSemesterId.value, semesterId)) return;
     assignments.value = Array.isArray(nextAssignments) ? nextAssignments : [];
-    const currentAssignmentExists = assignments.value.some((item) => sameEntityId(item.id, selectedAssignment.value));
-    const nextAssignmentId = currentAssignmentExists
-      ? selectedAssignment.value
-      : assignments.value[0]?.id ?? null;
+    const nextAssignmentId = availableAssignmentId(assignments.value, selectedAssignment.value,
+      activeTeacherModule.value !== "assignments");
     if (!sameEntityId(nextAssignmentId, selectedAssignment.value)) {
       selectedAssignment.value = nextAssignmentId;
     } else if (nextAssignmentId) {
@@ -2107,22 +2106,6 @@ function validateAssignmentClasses() {
     return false;
   }
   return true;
-}
-
-function assignmentClassNames(assignment) {
-  if (!assignment) return [];
-  if (Array.isArray(assignment.classNames) && assignment.classNames.length) {
-    return normalizedClassNames(assignment.classNames);
-  }
-  if (!assignment.className) return [];
-  return normalizedClassNames([assignment.className]);
-}
-
-function normalizedClassNames(values) {
-  return [...new Set((values || [])
-    .flatMap((value) => String(value || "").split(/[,，]/))
-    .map((item) => item.trim())
-    .filter(Boolean))];
 }
 
 async function confirmAssignmentPublish() {
@@ -3059,7 +3042,7 @@ function formatJson(value) {
 }
 
 async function publishGrades(rows = null) {
-  const targets = rows || publishTargets.value;
+  const targets = Array.isArray(rows) ? rows : publishTargets.value;
   const ids = targets.map((item) => item.id);
   if (ids.length === 0) {
     ElMessage.warning("请先选择或勾选已复核的提交");

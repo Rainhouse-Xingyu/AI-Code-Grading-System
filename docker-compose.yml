@@ -51,6 +51,7 @@ services:
       REDIS_PORT: 6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:-redis_pass}
       JWT_SECRET: ${JWT_SECRET:-change-me-change-me-change-me-change-me}
+      AI_CALLBACK_SECRET: ${AI_CALLBACK_SECRET:-${JWT_SECRET:-change-me-change-me-change-me-change-me}}
       ID_CARD_ENCRYPTION_KEY: ${ID_CARD_ENCRYPTION_KEY:-change-me-id-card-secret-change-me}
       APP_ENV_FILE: /config/.env
       STORAGE_ROOT: /data/ai-grading
@@ -86,6 +87,7 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD:-redis_pass}@redis:6379/0
       AI_REDIS_QUEUE: ${AI_REDIS_QUEUE:-ai:grading:tasks}
       BACKEND_CALLBACK_URL: http://backend:8080/internal/ai-callback
+      AI_CALLBACK_SECRET: ${AI_CALLBACK_SECRET:-${JWT_SECRET:-change-me-change-me-change-me-change-me}}
       AI_ENABLE_REMOTE: ${AI_ENABLE_REMOTE:-false}
       AI_PROVIDER: ${AI_PROVIDER:-deepseek}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}

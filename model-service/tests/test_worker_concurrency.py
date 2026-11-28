@@ -3,7 +3,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -31,6 +31,17 @@ class WorkerConfigurationTests(unittest.TestCase):
 
 
 class WorkerConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_callback_includes_shared_secret(self) -> None:
+        response = Mock()
+        payload = {"task_id": 1, "status": "success"}
+        with (patch.object(main, "BACKEND_CALLBACK_URL", "http://backend/internal/ai-callback"),
+              patch.object(main, "CALLBACK_SECRET", "test-callback-secret"),
+              patch.object(main, "http_post", new=AsyncMock(return_value=response)) as post):
+            await main.post_callback(payload)
+        post.assert_awaited_once_with("http://backend/internal/ai-callback", json=payload,
+                                     headers={"X-AI-Callback-Secret": "test-callback-secret"}, timeout=30)
+        response.raise_for_status.assert_called_once()
+
     async def asyncSetUp(self) -> None:
         main.ACTIVE_WORKER_IDS.clear()
 

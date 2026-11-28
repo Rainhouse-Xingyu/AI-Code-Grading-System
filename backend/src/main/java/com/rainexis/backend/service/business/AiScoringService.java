@@ -1251,7 +1251,8 @@ public class AiScoringService {
         if (total.compareTo(BigDecimal.ZERO) < 0 || total.compareTo(max) > 0) {
             throw BusinessException.badRequest("AI过程性应用分数超出范围");
         }
-        if (!(result.get("dimension_scores") instanceof List<?> dimensions) || dimensions.isEmpty()) {
+        if (!(result.get("dimension_scores") instanceof List<?> dimensions)
+                || (max.compareTo(BigDecimal.ZERO) > 0 && dimensions.isEmpty())) {
             throw BusinessException.badRequest("AI过程性应用返回缺少 dimension_scores");
         }
     }

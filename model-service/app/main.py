@@ -61,6 +61,7 @@ REDIS_URL = startup_value("REDIS_URL")
 REDIS_QUEUE = startup_value("AI_REDIS_QUEUE", "ai:grading:tasks")
 REDIS_CANCELLED_TASKS = f"{REDIS_QUEUE}:cancelled"
 BACKEND_CALLBACK_URL = startup_value("BACKEND_CALLBACK_URL")
+CALLBACK_SECRET = startup_value("AI_CALLBACK_SECRET", startup_value("JWT_SECRET", "dev-secret-change-me-dev-secret-change-me"))
 WORKER_ENABLED = enabled(startup_value("WORKER_ENABLED", "false"))
 WORKER_CONCURRENCY_MIN = 1
 WORKER_CONCURRENCY_MAX = 10
@@ -417,7 +418,8 @@ async def consume_cancelled_marker_safely(client: Any, task_id: int | None) -> b
 async def post_callback(payload: dict[str, Any]) -> None:
     if not BACKEND_CALLBACK_URL:
         raise RuntimeError("BACKEND_CALLBACK_URL is not configured")
-    response = await http_post(BACKEND_CALLBACK_URL, json=payload, timeout=30)
+    response = await http_post(BACKEND_CALLBACK_URL, json=payload,
+                               headers={"X-AI-Callback-Secret": CALLBACK_SECRET}, timeout=30)
     response.raise_for_status()
 
 

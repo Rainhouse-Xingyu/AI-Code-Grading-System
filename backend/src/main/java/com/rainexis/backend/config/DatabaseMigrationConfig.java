@@ -47,6 +47,7 @@ public class DatabaseMigrationConfig {
         }
         ensureSemesterTables();
         ensureAiTaskColumns();
+        ensureAiReportColumns();
         normalizeFallbackTokenUsage();
         removeLegacySuperAdmin();
         jdbcTemplate.update("""
@@ -114,6 +115,19 @@ public class DatabaseMigrationConfig {
 
     private void ensureAiTaskColumns() {
         addColumnIfMissing("t_ai_task", "batch_id", "VARCHAR(64)");
+    }
+
+    /** CREATE TABLE IF NOT EXISTS 不会升级已有表，旧库也必须补齐并行评分字段。 */
+    private void ensureAiReportColumns() {
+        for (String column : List.of("llm_status", "keyword_status", "ai_process_status")) {
+            addColumnIfMissing("t_ai_report", column, "VARCHAR(20)");
+        }
+        for (String column : List.of("llm_score", "keyword_score", "ai_process_score", "average_score")) {
+            addColumnIfMissing("t_ai_report", column, "DECIMAL(5,2)");
+        }
+        for (String column : List.of("llm_result_json", "keyword_result_json", "ai_process_result_json")) {
+            addColumnIfMissing("t_ai_report", column, "LONGTEXT");
+        }
     }
 
     /** 旧版本曾把确定性兜底的字符估算写成 Token；兜底没有调用模型，真实用量应为 0。 */

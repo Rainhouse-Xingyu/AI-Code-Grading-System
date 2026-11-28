@@ -1,11 +1,16 @@
 package com.rainexis.backend.controller;
 
 import com.rainexis.backend.common.ApiResponse;
+import com.rainexis.backend.common.BusinessException;
 import com.rainexis.backend.entity.TAiTask;
 import com.rainexis.backend.service.business.AiScoringService;
 import java.util.Map;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -18,14 +23,22 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/internal")
 public class InternalAiCallbackController {
     private final AiScoringService aiScoringService;
+    private final byte[] callbackSecret;
 
-    public InternalAiCallbackController(AiScoringService aiScoringService) {
+    public InternalAiCallbackController(AiScoringService aiScoringService,
+                                       @Value("${app.ai.callback-secret}") String callbackSecret) {
         this.aiScoringService = aiScoringService;
+        this.callbackSecret = callbackSecret.getBytes(StandardCharsets.UTF_8);
     }
 
     /** 接收AI服务的评分结果回调 */
     @PostMapping("/ai-callback")
-    public ApiResponse<TAiTask> callback(@RequestBody CallbackRequest request) {
+    public ApiResponse<TAiTask> callback(@RequestBody CallbackRequest request,
+            @RequestHeader(name = "X-AI-Callback-Secret", required = false) String secret) {
+        if (callbackSecret.length == 0 || secret == null
+                || !MessageDigest.isEqual(callbackSecret, secret.getBytes(StandardCharsets.UTF_8))) {
+            throw BusinessException.unauthorized("AI 回调身份校验失败");
+        }
         return ApiResponse.ok(aiScoringService.handleCallback(
                 request.taskId(),
                 request.status(),

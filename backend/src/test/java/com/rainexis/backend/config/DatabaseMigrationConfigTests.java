@@ -13,6 +13,27 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 class DatabaseMigrationConfigTests {
 
     @Test
+    void legacyReportTableIsUpgradedIdempotentlyWithoutRewritingGrades() {
+        DataSource dataSource = createDataSource("migration_legacy_report");
+        new ResourceDatabasePopulator(new ClassPathResource("schema.sql")).execute(dataSource);
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        var columns = java.util.List.of("llm_status", "keyword_status", "ai_process_status",
+                "llm_score", "keyword_score", "ai_process_score", "average_score",
+                "llm_result_json", "keyword_result_json", "ai_process_result_json");
+        columns.forEach(column -> jdbc.execute("ALTER TABLE t_ai_report DROP COLUMN " + column));
+        jdbc.update("INSERT INTO t_ai_report (id, submission_id, model_name, total_score, report_markdown) VALUES (1, 1, 'legacy', 88, '旧报告')");
+        DatabaseMigrationConfig migration = new DatabaseMigrationConfig(jdbc);
+        migration.migrate();
+        migration.migrate();
+        assertThatCode(() -> jdbc.queryForList("SELECT " + String.join(",", columns) + " FROM t_ai_report"))
+                .doesNotThrowAnyException();
+        assertThat(jdbc.queryForObject("SELECT total_score FROM t_ai_report WHERE id=1", java.math.BigDecimal.class))
+                .isEqualByComparingTo("88");
+        assertThat(jdbc.queryForObject("SELECT report_markdown FROM t_ai_report WHERE id=1", String.class))
+                .isEqualTo("旧报告");
+    }
+
+    @Test
     void migrationChecksColumnsOnlyInTheCurrentSchema() {
         DataSource dataSource = createDataSource("migration_current_schema");
         new ResourceDatabasePopulator(new ClassPathResource("schema.sql")).execute(dataSource);

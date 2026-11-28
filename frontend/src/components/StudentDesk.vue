@@ -46,10 +46,12 @@
         <div class="student-table-scroll">
           <el-table
             :data="assignments"
+            row-key="id"
+            :current-row-key="selectedAssignment"
             height="310"
             highlight-current-row
             class="student-data-table assignment-table"
-            @current-change="selectAssignment"
+            @row-click="selectAssignment"
           >
             <el-table-column prop="title" label="标题" min-width="170" show-overflow-tooltip />
             <el-table-column prop="language" label="语言" width="90" />
@@ -315,8 +317,8 @@ async function refresh() {
     ]);
     assignments.value = nextAssignments;
     submissions.value = nextSubmissions;
-    if (!selectedAssignment.value && nextAssignments[0]) {
-      selectedAssignment.value = nextAssignments[0].id;
+    if (!nextAssignments.some((item) => item.id === selectedAssignment.value)) {
+      selectAssignment(nextAssignments[0]);
     }
   } catch (error) {
     ElMessage.error(messageOf(error));

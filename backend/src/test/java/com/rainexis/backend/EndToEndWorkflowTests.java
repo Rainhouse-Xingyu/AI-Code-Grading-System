@@ -58,6 +58,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.http.MediaType;
@@ -135,6 +136,9 @@ class EndToEndWorkflowTests {
     private WebApplicationContext webApplicationContext;
 
     private MockMvc mockMvc;
+
+    @Value("${app.ai.callback-secret}")
+    private String callbackSecret;
 
     @Autowired
     private ObjectMapper objectMapper;
@@ -1143,6 +1147,7 @@ class EndToEndWorkflowTests {
         ));
 
         mockMvc.perform(post("/internal/ai-callback")
+                        .header("X-AI-Callback-Secret", callbackSecret)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"taskId":%d,"submissionId":%d,"status":"success","result":%s}
@@ -1190,10 +1195,14 @@ class EndToEndWorkflowTests {
                 "issues", List.of(),
                 "file_analysis", List.of(),
                 "report_markdown", "# 本地模型评分报告",
+                // Python worker 对未配置的 AI 过程评分点返回空维度，不能误判为无效回调。
+                "ai_process_result", Map.of("total_score", 0, "dimension_scores", List.of(),
+                        "report_markdown", "未配置 AI 过程评分点", "token_usage", 0),
                 "token_usage", 777
         ));
 
         mockMvc.perform(post("/internal/ai-callback")
+                        .header("X-AI-Callback-Secret", callbackSecret)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"taskId":%d,"submissionId":%d,"status":"success","result":%s}
@@ -2003,6 +2012,44 @@ class EndToEndWorkflowTests {
                 .getResponse()
                 .getContentAsString();
         return objectMapper.readTree(json).path("data").path("submission").path("id").asLong();
+    }
+
+    @Test
+    void aiCallbackRejectsUnauthenticatedRequests() throws Exception {
+        for (String secret : List.of("", "wrong-secret")) {
+            mockMvc.perform(post("/internal/ai-callback")
+                            .header("X-AI-Callback-Secret", secret)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"taskId\":1,\"status\":\"success\"}"))
+                    .andExpect(status().isUnauthorized())
+                    .andExpect(jsonPath("$.message").value("AI 回调身份校验失败"));
+        }
+    }
+
+    @Test
+    void teacherReviewRejectsOutOfRangeScores() throws Exception {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        String className = "ReviewBounds-" + suffix;
+        String token = registerTeacher("review_bounds_" + suffix, className);
+        Long assignmentId = createPublishedAssignment(token);
+        String username = "bounds_" + UUID.randomUUID();
+        importStudent(token, username, "分数边界", className);
+        Long submissionId = submitZip(login(username, "123456"), assignmentId);
+        insertAiReport(submissionId, "manual", 0);
+        for (String body : List.of("{\"finalScore\":-1}", "{\"finalScore\":100.01}",
+                "{\"modifiedJson\":\"[{\\\"score\\\":101}]\"}")) {
+            mockMvc.perform(put("/api/v1/teacher-reviews/" + submissionId)
+                            .header("Authorization", bearer(token))
+                            .contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.message").value("复核总分必须在 0-100 之间"));
+        }
+        for (int score : List.of(0, 100)) {
+            mockMvc.perform(put("/api/v1/teacher-reviews/" + submissionId)
+                            .header("Authorization", bearer(token))
+                            .contentType(MediaType.APPLICATION_JSON).content("{\"finalScore\":" + score + "}"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.finalScore").value(score));
+        }
     }
 
     private void insertAiReport(Long submissionId, String modelName, int tokenUsage) {

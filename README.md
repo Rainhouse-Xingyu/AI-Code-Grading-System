@@ -33,6 +33,8 @@ npm run dev
 
 默认前端地址是 `http://localhost:5173`，后端地址是 `http://localhost:8080`。后端默认连接 MySQL；自动化测试会显式使用 H2 隔离环境。前端采用 `Vue3 + Vite + Element Plus`，使用 JavaScript，不使用 TypeScript。
 
+后端启动会检查并补齐旧库缺失的评分报告字段（包括 V1.12/V1.13 的并行评分与 AI 过程评分字段），可重复启动；升级时不重算已有成绩。测试旧库升级时需覆盖“已有提交及评分任务”的场景，空表查询不能发现所有缺失字段。
+
 前端目录约定：
 
 - `frontend/src/components`：页面与复用组件。
@@ -73,6 +75,7 @@ docker compose --profile local-inference up --build
 - `STORAGE_ROOT` 是后端文件存储根目录，Linux 推荐 `/data/ai-grading`，Windows 可使用 `D:/ai-grading`；Compose 会绑定挂载到容器 `/data/ai-grading`。
 - `LOCAL_AI_BASE_URL`、`LOCAL_AI_MODEL`、`LOCAL_AI_API_KEY` 用于 DeepSeek 失败后的 OpenAI 兼容 fallback 模型。
 - `AI_ENABLE_REMOTE=false` 时，AI 服务使用确定性的 fallback 评分，便于离线演示。
+- 后端与模型服务的评分回调必须使用相同的 `AI_CALLBACK_SECRET`，请求头为 `X-AI-Callback-Secret`。Compose 未单独配置时沿用 `JWT_SECRET`；上线应设置随机密钥。升级此版本需同时重建 `backend` 与 `model-service`，旧 worker 不带回调密钥会被拒绝。
 - `LOCAL_AI_BASE_URL` 可指向局域网 GPU 推理服务的 OpenAI 兼容接口；不要指向 `model-service` 自身端口。
 - `AI_PROMPT_FULL_CODE_CHAR_LIMIT` / `AI_PROMPT_CORE_CODE_CHAR_LIMIT` 默认 `8000` / `30000`，控制评分 Prompt 的代码截取策略；超大项目默认每个文件保留前 `100` 行。
 - `LOCAL_INFERENCE_*` 用于配置仓库内独立 `inference-service`，默认端口为 `8002`；`LOCAL_INFERENCE_MODEL_PATH` 是真实模型路径，`LOCAL_INFERENCE_SERVED_MODEL_NAME` 应与 `LOCAL_AI_MODEL` 一致。
