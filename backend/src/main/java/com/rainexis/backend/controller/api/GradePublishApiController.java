@@ -27,6 +27,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 成绩发布 API 控制器
@@ -59,6 +60,7 @@ public class GradePublishApiController {
 
     /** 批量发布成绩（需先完成教师复核，需 CSRF Token） */
     @PostMapping("/push")
+    @Transactional
     public ApiResponse<List<TGradePublish>> push(@RequestBody PushRequest request) {
         AuthContext.requireTeacher();
         if (request == null || request.submissionIds() == null || request.submissionIds().isEmpty()) {
@@ -78,6 +80,7 @@ public class GradePublishApiController {
 
     /** 按当前作业一键推送所有已复核成绩（教师班级/作业维度，需 CSRF Token） */
     @PostMapping("/push-all")
+    @Transactional
     public ApiResponse<List<TGradePublish>> pushAll(@RequestBody PushAllRequest request) {
         AuthContext.requireTeacher();
         if (request == null || request.assignmentId() == null) {
@@ -103,6 +106,7 @@ public class GradePublishApiController {
 
     /** 撤回已发布的成绩 */
     @PostMapping("/retract/{id}")
+    @Transactional
     public ApiResponse<TGradePublish> retract(@PathVariable Long id) {
         AuthContext.requireTeacher();
         TGradePublish publish = publishMapper.selectById(id);

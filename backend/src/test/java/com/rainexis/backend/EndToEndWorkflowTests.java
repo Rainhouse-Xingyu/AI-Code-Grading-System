@@ -2037,6 +2037,7 @@ class EndToEndWorkflowTests {
         Long submissionId = submitZip(login(username, "123456"), assignmentId);
         insertAiReport(submissionId, "manual", 0);
         for (String body : List.of("{\"finalScore\":-1}", "{\"finalScore\":100.01}",
+                "{\"finalScore\":100.0001}", "{\"finalScore\":-0.0001}",
                 "{\"modifiedJson\":\"[{\\\"score\\\":101}]\"}")) {
             mockMvc.perform(put("/api/v1/teacher-reviews/" + submissionId)
                             .header("Authorization", bearer(token))
@@ -2050,6 +2051,15 @@ class EndToEndWorkflowTests {
                             .contentType(MediaType.APPLICATION_JSON).content("{\"finalScore\":" + score + "}"))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.finalScore").value(score));
         }
+        for (String score : List.of("100.00000000000001", "99.99999999999997")) {
+            mockMvc.perform(put("/api/v1/teacher-reviews/" + submissionId)
+                            .header("Authorization", bearer(token))
+                            .contentType(MediaType.APPLICATION_JSON).content("{\"finalScore\":" + score + "}"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.finalScore").value(100));
+        }
+        var saved = submissionMapper.selectById(submissionId).getCurrentScore();
+        assertThat(saved).isEqualByComparingTo("100.00");
+        assertThat(saved.scale()).isEqualTo(2);
     }
 
     private void insertAiReport(Long submissionId, String modelName, int tokenUsage) {

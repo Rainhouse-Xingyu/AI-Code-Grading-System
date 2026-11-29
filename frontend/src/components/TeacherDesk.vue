@@ -307,6 +307,7 @@
                 <el-checkbox v-model="jointReviewEnabled" size="small">联合评审</el-checkbox>
                 <el-button size="small" type="primary" @click="startScoring">批量 AI 评分</el-button>
                 <el-button size="small" @click="openManualScoring">手动评分</el-button>
+                <el-button size="small" :disabled="!scoringSelection.length || submissionsLoading" @click="openBatchReview(scoringSelection)">批量复核所选</el-button>
               </div>
             </div>
 
@@ -625,10 +626,10 @@
             <div class="module-intro-copy">
               <span class="module-kicker">REVIEW &amp; RELEASE</span>
               <h3>教师复核与成绩发布</h3>
-              <p>左侧选择学生，右侧核对 AI 报告、调整分项得分并完成最终发布。</p>
+              <p>可逐份调整评分，或批量采用已保存的评分，再统一推送成绩。</p>
             </div>
             <div class="module-summary-grid review-summary-grid">
-              <MetricCard label="待复核报告" :value="reviewSubmissionRows.length" />
+              <MetricCard label="评分报告" :value="reviewSubmissionRows.length" />
               <MetricCard label="当前 AI 分" :value="report ? scoreText(report.totalScore) : '--'" />
               <MetricCard label="分项合计" :value="dimensionScores.length ? dimensionTotal.toFixed(2) : '--'" />
             </div>
@@ -655,6 +656,8 @@
                   </el-select>
                 </div>
                 <div class="panel-toolbar-actions review-history-actions">
+                  <el-button type="primary" :disabled="!reviewSubmissionRows.length || submissionsLoading" @click="openBatchReview(reviewSubmissionRows)">批量复核当前列表</el-button>
+                  <el-button type="success" :disabled="!selectedAssignment || submissionsLoading || !submissions.length" @click="publishAllGrades()">一键推送全部成绩</el-button>
                   <el-button @click="loadReportHistory">AI 报告历史</el-button>
                   <el-button @click="openReportCompare">模型评分对比</el-button>
                   <el-button @click="loadReviewHistory">复核历史</el-button>
@@ -666,7 +669,7 @@
               <aside class="review-submission-list">
                 <div class="review-list-head">
                   <div>
-                    <strong>AI 已评分作业</strong>
+                    <strong>已评分作业</strong>
                     <span>选择一名学生进入复核</span>
                   </div>
                   <el-tag type="info" effect="plain">{{ reviewSubmissionRows.length }} 份</el-tag>
@@ -682,7 +685,7 @@
                   >
                     <el-table-column prop="studentUsername" label="学号" min-width="100" show-overflow-tooltip />
                     <el-table-column prop="studentRealName" label="姓名" min-width="90" show-overflow-tooltip />
-                    <el-table-column label="AI 分" width="76">
+                    <el-table-column label="当前分" width="76">
                       <template #default="{ row }"><strong class="score-cell">{{ scoreText(row.currentScore) }}</strong></template>
                     </el-table-column>
                     <el-table-column label="状态" width="88">
@@ -1024,6 +1027,36 @@
       </template>
     </el-dialog>
 
+    <el-dialog v-model="batchReviewVisible" title="批量复核成绩" width="680px" :close-on-click-modal="false" :close-on-press-escape="!batchReviewSubmitting" :show-close="!batchReviewSubmitting">
+      <p>{{ batchReviewAssignmentLabel }} · 共 {{ batchReviewRows.length }} 份提交</p>
+      <el-alert title="采用每份提交当前已保存的评分和报告。已有复核、已发布、未评分及待人工评分的提交会跳过。复核后仍需推送，学生才会看到成绩。" type="info" :closable="false" />
+      <template v-if="!batchReviewResult">
+        <el-form label-position="top" style="margin-top: 16px">
+          <el-form-item label="统一复核评语（可选）">
+            <el-input v-model="batchReviewComment" type="textarea" :rows="3" :disabled="batchReviewSubmitting" placeholder="默认：已批量复核评分报告。" />
+          </el-form-item>
+        </el-form>
+        <el-table :data="batchReviewRows" max-height="280" size="small">
+          <el-table-column prop="studentUsername" label="学号" />
+          <el-table-column prop="studentRealName" label="姓名" />
+          <el-table-column label="当前状态"><template #default="{ row }">{{ submissionStatusText(row.status) }}</template></el-table-column>
+        </el-table>
+      </template>
+      <template v-else>
+        <el-alert :title="`复核成功 ${batchReviewResult.reviewed.length} 份，跳过 ${batchReviewResult.skipped.length} 份`" :type="batchReviewResult.reviewed.length ? 'success' : 'warning'" :closable="false" style="margin-top: 16px" />
+        <el-table :data="batchReviewSkippedRows" max-height="320" size="small" empty-text="全部提交均已复核成功">
+          <el-table-column prop="studentUsername" label="学号" width="120" />
+          <el-table-column prop="studentRealName" label="姓名" width="130" />
+          <el-table-column prop="reason" label="跳过原因" />
+        </el-table>
+        <p v-if="batchReviewResult.reviewed.length">成功复核的提交已选中，可继续推送成绩。</p>
+      </template>
+      <template #footer>
+        <el-button :disabled="batchReviewSubmitting" @click="batchReviewVisible = false">{{ batchReviewResult ? '关闭' : '取消' }}</el-button>
+        <el-button v-if="!batchReviewResult" type="primary" :loading="batchReviewSubmitting" @click="submitBatchReview()">确认批量复核</el-button>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="reportHistoryVisible" class="teacher-workflow-dialog history-dialog" title="AI 报告历史" width="820px">
       <div class="dialog-intro">
         <strong>历次模型评分记录</strong>
@@ -1192,6 +1225,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import { ElMessage, ElMessageBox } from "element-plus";
 import { messageOf } from "../JS/api.js";
 import { assignmentClassNames, assignmentOptionLabel, availableAssignmentId, normalizedClassNames } from "../JS/assignment.js";
+import { sumScores } from "../JS/score.js";
 import { renderMarkdown } from "../JS/markdown.js";
 import "../CSS/teacher-workflow-pages.css";
 import MetricCard from "./MetricCard.vue";
@@ -1336,6 +1370,16 @@ const reviewHistory = ref([]);
 const dimensionScores = ref([]);
 const finalScore = ref("");
 const reviewComment = ref("");
+const batchReviewVisible = ref(false);
+const batchReviewSubmitting = ref(false);
+const batchReviewRows = ref([]);
+const batchReviewAssignmentId = ref(null);
+const batchReviewAssignmentLabel = ref("");
+const batchReviewComment = ref("");
+const batchReviewResult = ref(null);
+const batchReviewSkippedRows = computed(() => (batchReviewResult.value?.skipped || []).map(item => ({
+  ...batchReviewRows.value.find(row => String(row.id) === String(item.submissionId)), ...item
+})));
 const reportMarkdown = ref("");
 const studentSearch = ref("");
 const submissionQuery = reactive({
@@ -1381,12 +1425,8 @@ const templateForm = reactive({
 const reportHtml = computed(() => renderMarkdown(reportMarkdown.value || report.value?.reportMarkdown || ""));
 const issueRows = computed(() => parseIssueRows(report.value?.suggestion));
 const rubricPreviewJson = computed(() => formatJson(rubric.value?.rubricJson || rubric.value?.parsedJson || rubric.value));
-const dimensionTotal = computed(() =>
-  dimensionScores.value.reduce((sum, item) => sum + Number(item.score || 0), 0)
-);
-const manualScoreTotal = computed(() =>
-  manualScoreRows.value.reduce((sum, item) => sum + Number(item.score || 0), 0)
-);
+const dimensionTotal = computed(() => sumScores(dimensionScores.value));
+const manualScoreTotal = computed(() => sumScores(manualScoreRows.value));
 const isAdmin = computed(() => props.user.role === "admin");
 const selectedSemester = computed(() => semesters.value.find((item) => item.id === selectedSemesterId.value) || null);
 const teacherSubtitle = computed(() => {
@@ -2926,6 +2966,48 @@ async function loadExistingReview() {
     reportMarkdown.value = review.modifiedMarkdown || reportMarkdown.value;
   } catch {
     // A submission without a saved review should still open the AI report for first-time review.
+  }
+}
+
+function openBatchReview(rows) {
+  if (batchReviewSubmitting.value || !selectedAssignment.value || !rows.length) return;
+  if (rows.length > 200) {
+    ElMessage.warning("每次最多复核 200 份，请在提交评分中分批选择");
+    return;
+  }
+  batchReviewAssignmentId.value = selectedAssignment.value;
+  const assignment = assignments.value.find(item => item.id === selectedAssignment.value);
+  batchReviewAssignmentLabel.value = assignment ? assignmentOptionLabel(assignment) : "当前作业";
+  batchReviewRows.value = rows.map(row => ({ ...row }));
+  batchReviewComment.value = "";
+  batchReviewResult.value = null;
+  batchReviewVisible.value = true;
+}
+
+async function submitBatchReview() {
+  if (batchReviewSubmitting.value || batchReviewResult.value) return;
+  batchReviewSubmitting.value = true;
+  try {
+    const result = await props.api.post("/api/v1/teacher-reviews/batch", {
+      assignmentId: batchReviewAssignmentId.value,
+      submissionIds: batchReviewRows.value.map(row => row.id),
+      finalComment: batchReviewComment.value
+    });
+    batchReviewResult.value = result;
+    if (selectedAssignment.value === batchReviewAssignmentId.value) {
+      // 清除“已评分”等状态筛选，复核后的记录才能继续选中并推送。
+      if (result.reviewed.length) submissionQuery.status = "";
+      await refreshSubmissions();
+      if (selectedAssignment.value !== batchReviewAssignmentId.value) return;
+      const reviewedIds = new Set(result.reviewed.map(item => String(item.submissionId)));
+      scoringSelection.value = submissions.value.filter(row => reviewedIds.has(String(row.id)));
+      await syncSubmissionTableSelections();
+      if (reviewedIds.has(String(selectedSubmission.value))) await loadReport(selectedSubmission.value);
+    }
+  } catch (error) {
+    ElMessage.error(batchReviewResult.value ? `复核已完成，列表刷新失败：${messageOf(error)}` : messageOf(error));
+  } finally {
+    batchReviewSubmitting.value = false;
   }
 }
 

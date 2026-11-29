@@ -78,6 +78,7 @@ public class AuthInterceptor implements HandlerInterceptor {
         }
         String path = request.getRequestURI();
         return path.equals("/api/v1/ai-tasks/batch-score")
+                || path.equals("/api/v1/teacher-reviews/batch")
                 || path.startsWith("/api/v1/grade-publish/")
                 || path.equals("/api/v1/files/cleanup")
                 || (path.startsWith("/api/v1/semesters/") && path.endsWith("/files/cleanup"))
