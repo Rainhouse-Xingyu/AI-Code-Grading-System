@@ -47,7 +47,7 @@ import org.springframework.stereotype.Service;
 @Service
 public class ZipStructureService {
     private static final Set<String> CODE_EXTENSIONS = Set.of(
-            ".java", ".py", ".c", ".cpp", ".h", ".hpp", ".js", ".ts", ".go", ".rs", ".kt", ".swift"
+            ".java", ".py", ".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".js", ".mjs", ".cjs", ".ts", ".go", ".rs", ".kt", ".swift"
     );
     private static final Set<String> AI_PROCESS_EXTENSIONS = Set.of(".json");
     private static final Set<String> BLACKLIST_DIRS = Set.of(
@@ -125,7 +125,7 @@ public class ZipStructureService {
                     aiProcessFiles.add(aiProcessFile(entryName, buffer.size(), decoded));
                     continue;
                 }
-                if (!CODE_EXTENSIONS.contains(extension)) {
+                if (!CODE_EXTENSIONS.contains(extension) && !List.of("", ".txt").contains(extension)) {
                     warnings.add("跳过非代码文件: " + entryName);
                     continue;
                 }
@@ -134,12 +134,23 @@ public class ZipStructureService {
                     continue;
                 }
                 DecodedContent decoded = decodeCodeContent(buffer.toByteArray());
+                String detectedLanguage = detectLanguage(extension, null);
+                String sourceHint = CodeEvidenceService.sourceLanguage(decoded.content());
+                if (!CODE_EXTENSIONS.contains(extension)) {
+                    if ("unknown".equals(sourceHint)) {
+                        warnings.add("跳过无法识别为源码的文件: " + entryName);
+                        continue;
+                    }
+                    detectedLanguage = sourceHint;
+                }
                 if (!StandardCharsets.UTF_8.equals(decoded.charset())) {
                     warnings.add("代码文件已从 " + decoded.charset().displayName() + " 转为 UTF-8: " + entryName);
                 }
                 Map<String, Object> file = new LinkedHashMap<>();
                 file.put("path", entryName);
-                file.put("language", detectLanguage(extension, language));
+                file.put("language", detectedLanguage);
+                file.put("source_language_hint", sourceHint);
+                file.put("language_source", CODE_EXTENSIONS.contains(extension) ? "extension" : "source_hint");
                 file.put("size", buffer.size());
                 file.put("encoding", decoded.charset().displayName());
                 file.put("lines", decoded.content().isBlank() ? 0 : decoded.content().split("\\R", -1).length);
@@ -158,6 +169,9 @@ public class ZipStructureService {
             throw BusinessException.badRequest("ZIP 中未发现受支持的代码文件");
         }
         files.sort(Comparator.comparing(item -> item.get("path").toString()));
+        boolean cppProject = "cpp".equals(language) || files.stream().anyMatch(file -> "cpp".equals(file.get("language")));
+        if (cppProject) files.stream().filter(file -> extensionOf(file.get("path").toString()).equals(".h"))
+                .forEach(file -> file.put("language", "cpp"));
         Map<String, Object> securityScan = scanPromptInjection(files);
         if (Boolean.TRUE.equals(securityScan.get("prompt_injection_detected"))) {
             warnings.add("检测到疑似评分操纵话术，请教师复核 security_scan");
@@ -165,7 +179,15 @@ public class ZipStructureService {
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("total_files", files.size());
         root.put("total_lines", files.stream().mapToInt(item -> ((Number) item.get("lines")).intValue()).sum());
-        root.put("language", language);
+        List<String> detectedLanguages = files.stream().map(file -> file.get("language").toString()).distinct().sorted().toList();
+        String effectiveLanguage = detectedLanguages.size() == 1 ? detectedLanguages.get(0) : "mixed";
+        root.put("language", effectiveLanguage);
+        root.put("declared_language", language == null || language.isBlank() ? "auto" : language);
+        root.put("language_mode", language == null || language.isBlank() || "auto".equals(language) ? "auto" : "specified");
+        root.put("detected_languages", detectedLanguages);
+        if (language != null && !language.isBlank() && !"auto".equals(language) && !detectedLanguages.equals(List.of(language))) {
+            warnings.add("教师指定语言为 " + language + "，提交包含 " + String.join("、", detectedLanguages) + "；请结合评分要求复核，不因不相关语言关键词缺失扣分。");
+        }
         root.put("structure_summary", buildSummary(files));
         root.put("file_tree", files);
         root.put("ai_process", buildAiProcessPayload(aiProcessFiles));
@@ -173,7 +195,7 @@ public class ZipStructureService {
         root.put("security_scan", securityScan);
         root.put("warnings", warnings);
         try {
-            return new StructureResult(objectMapper.writeValueAsString(root), files.size());
+            return new StructureResult(objectMapper.writeValueAsString(root), files.size(), effectiveLanguage);
         } catch (Exception ex) {
             throw new BusinessException(500, "结构化 JSON 生成失败: " + ex.getMessage());
         }
@@ -240,15 +262,7 @@ public class ZipStructureService {
     }
 
     private String detectLanguage(String extension, String fallback) {
-        return switch (extension) {
-            case ".java" -> "java";
-            case ".py" -> "python";
-            case ".c", ".h" -> "c";
-            case ".cpp", ".hpp" -> "cpp";
-            case ".js" -> "javascript";
-            case ".ts" -> "typescript";
-            default -> fallback == null ? "unknown" : fallback;
-        };
+        return CodeEvidenceService.language("source" + extension);
     }
 
     private Map<String, Object> aiProcessFile(String path, int size, DecodedContent decoded) {
@@ -859,6 +873,6 @@ public class ZipStructureService {
     );
 
     /** 结构化分析结果 */
-    public record StructureResult(String structureJson, int fileCount) {
+    public record StructureResult(String structureJson, int fileCount, String language) {
     }
 }

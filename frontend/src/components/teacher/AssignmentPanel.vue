@@ -54,8 +54,10 @@
               </el-form-item>
               <el-form-item label="语言">
                 <el-select v-model="assignmentForm.language" :disabled="isPublishedAssignment" placeholder="选择语言">
+                  <el-option label="自动识别" value="auto" />
                   <el-option label="Java" value="java" />
                   <el-option label="Python" value="python" />
+                  <el-option label="C" value="c" />
                   <el-option label="C++" value="cpp" />
                   <el-option label="JavaScript" value="javascript" />
                 </el-select>
@@ -241,7 +243,7 @@
             <el-table-column label="截止时间" min-width="150" show-overflow-tooltip>
               <template #default="{ row }">{{ formatDateTime(row.endTime) }}</template>
             </el-table-column>
-            <el-table-column prop="language" label="语言" width="90" />
+            <el-table-column label="语言" width="110"><template #default="{ row }">{{ languageLabel(row.language) }}</template></el-table-column>
             <el-table-column label="状态" width="96">
               <template #default="{ row }">
                 <el-tag :type="assignmentStatusType(row.status)" size="small">{{ assignmentStatusText(row.status) }}</el-tag>
@@ -315,6 +317,7 @@
 <script setup>
 import { computed, ref } from "vue";
 import MetricCard from "../MetricCard.vue";
+import { languageLabel } from "../../JS/assignment.js";
 import { scoringMethodLabel } from "../../JS/rubric.js";
 
 const props = defineProps({

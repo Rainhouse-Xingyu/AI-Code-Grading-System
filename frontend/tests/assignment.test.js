@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { assignmentOptionLabel, assignmentClassNames, availableAssignmentId } from "../src/JS/assignment.js";
+import { assignmentOptionLabel, assignmentClassNames, availableAssignmentId, submissionsForAssignment } from "../src/JS/assignment.js";
 
 test("同一总任务的班级子作业在选择器中可以区分", () => {
   const assignments = ["测试1", "测试2", "测试3"].map((className) => ({
@@ -28,4 +28,15 @@ test("直接进入评分页不会默认选中总任务，并保留已选班级�
   assert.equal(availableAssignmentId(assignments, '3', true), 3);
   assert.equal(availableAssignmentId(assignments, 1, false), 1);
   assert.equal(availableAssignmentId(assignments.slice(0, 1), null, true), null);
+});
+
+test("学生切换作业后只显示该作业的提交和当前成绩", () => {
+  const submissions = [
+    {id: 1, assignmentId: 10, current: true, currentScore: 99.75},
+    {id: 2, assignmentId: 11, current: true, currentScore: null},
+    {id: 3, assignmentId: 10, current: false, currentScore: 85}
+  ];
+  assert.deepEqual(submissionsForAssignment(submissions, '11').map(item => item.id), [2]);
+  assert.deepEqual(submissionsForAssignment(submissions, 10).map(item => item.id), [1, 3]);
+  assert.deepEqual(submissionsForAssignment(submissions, null), []);
 });

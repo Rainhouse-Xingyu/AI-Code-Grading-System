@@ -43,8 +43,8 @@ public class RubricTemplateStructureService {
     public void prepare(TRubricTemplateItem item) {
         String text = (item.getDimensionName() == null ? "" : item.getDimensionName()) + " " + (item.getPointName() == null ? "" : item.getPointName());
         item.setScoringMethod(RubricScoringPolicy.method(item.getScoringMethod(), text));
-        if ((text.contains("过程性应用") || text.toLowerCase().contains("ai过程")) && RubricScoringPolicy.AVERAGE.equals(item.getScoringMethod())) {
-            throw BusinessException.badRequest("AI 交互记录评分支持仅 AI 或教师评分，不支持源码关键词计分");
+        if ((text.contains("过程性应用") || text.toLowerCase().contains("ai过程")) && RubricScoringPolicy.SEMANTIC.equals(item.getScoringMethod())) {
+            item.setScoringMethod(RubricScoringPolicy.AI);
         }
         List<Map<String, Object>> bands = bands(item);
         for (Map<String, Object> band : bands) {

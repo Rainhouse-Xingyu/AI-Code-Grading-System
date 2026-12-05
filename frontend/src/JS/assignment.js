@@ -5,6 +5,14 @@ export function normalizedClassNames(values) {
     .filter(Boolean))];
 }
 
+export function languageLabel(value) {
+  return ({ auto: "自动识别", mixed: "多语言", java: "Java", javascript: "JavaScript", python: "Python", c: "C", cpp: "C++", typescript: "TypeScript", unknown: "待识别" })[value] || value || "—";
+}
+
+export function submissionsForAssignment(submissions, assignmentId) {
+  return submissions.filter((item) => String(item.assignmentId) === String(assignmentId));
+}
+
 export function assignmentClassNames(assignment) {
   if (!assignment) return [];
   if (Array.isArray(assignment.classNames) && assignment.classNames.length) {

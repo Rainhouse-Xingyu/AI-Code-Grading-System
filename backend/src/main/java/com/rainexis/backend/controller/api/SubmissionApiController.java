@@ -127,11 +127,12 @@ public class SubmissionApiController {
             TProjectStructure structure = new TProjectStructure();
             structure.setSubmissionId(submission.getId());
             structure.setStructureJson(result.structureJson());
-            structure.setLanguage(assignment.getLanguage());
+            structure.setLanguage(result.language());
             structure.setFileCount(result.fileCount());
             structure.setCreatedAt(LocalDateTime.now());
             structureMapper.insert(structure);
             submission.setProjectStructureId(structure.getId());
+            submission.setLanguage(result.language());
             submission.setFileCount(result.fileCount());
             submission.setStatus("parsed");
             submissionMapper.updateById(submission);

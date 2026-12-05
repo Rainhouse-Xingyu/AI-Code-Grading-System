@@ -54,7 +54,7 @@
             @row-click="selectAssignment"
           >
             <el-table-column prop="title" label="标题" min-width="170" show-overflow-tooltip />
-            <el-table-column prop="language" label="语言" width="90" />
+            <el-table-column label="语言" width="110"><template #default="{ row }">{{ languageLabel(row.language) }}</template></el-table-column>
             <el-table-column prop="endTime" label="截止时间" min-width="170" />
             <el-table-column label="迟交策略" width="130">
               <template #default="{ row }">{{ latePolicyText(row) }}</template>
@@ -120,7 +120,7 @@
         </template>
 
         <div class="student-table-scroll">
-          <el-table :data="submissions" height="390" class="student-data-table submission-table">
+          <el-table :data="selectedSubmissions" height="390" class="student-data-table submission-table">
             <el-table-column prop="fileName" label="文件" min-width="170" show-overflow-tooltip />
             <el-table-column prop="submissionVersion" label="版本" width="70" />
             <el-table-column prop="uploadTime" label="提交时间" min-width="170" />
@@ -176,7 +176,7 @@
             <span>教师最终分、分项得分与完整 Markdown 反馈</span>
           </div>
           <div class="panel-toolbar-actions">
-            <el-tag :type="grade ? 'success' : 'info'" size="small">{{ grade ? "已发布" : "等待发布" }}</el-tag>
+            <el-tag :type="grade ? 'success' : 'info'" size="small">{{ grade ? "已发布" : gradeLoading ? "加载中" : currentSubmission?.status === 'published' ? "待查询" : "等待发布" }}</el-tag>
           </div>
         </div>
       </template>
@@ -262,6 +262,7 @@ import { computed, onMounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { messageOf } from "../JS/api.js";
 import { renderMarkdown } from "../JS/markdown.js";
+import { languageLabel, submissionsForAssignment } from "../JS/assignment.js";
 import MetricCard from "./MetricCard.vue";
 
 const props = defineProps({
@@ -273,15 +274,19 @@ const submissions = ref([]);
 const selectedAssignment = ref(null);
 const uploadProgress = ref(0);
 const grade = ref(null);
+const gradeLoading = ref(false);
 let gradeRequestId = 0;
 const selectedAssignmentRow = computed(() => assignments.value.find((item) => item.id === selectedAssignment.value) || null);
 const selectedAssignmentExpired = computed(() => isExpired(selectedAssignmentRow.value));
 const activeAssignmentCount = computed(() => assignments.value.filter((item) => !isExpired(item) && item.status === "published").length);
 const publishedSubmissionCount = computed(() => submissions.value.filter((item) => item.status === "published").length);
-const currentSubmission = computed(() => submissions.value.find((item) => item.current) || submissions.value[0] || null);
+const selectedSubmissions = computed(() => submissionsForAssignment(submissions.value, selectedAssignment.value));
+const currentSubmission = computed(() => selectedSubmissions.value.find((item) => item.current) || selectedSubmissions.value[0] || null);
 const reportEmptyDescription = computed(() =>
   selectedAssignment.value
-    ? "该作业的成绩尚未发布，发布后可在这里查看总分和完整报告"
+    ? gradeLoading.value ? "正在加载最终成绩报告"
+      : currentSubmission.value?.status === "published" ? "成绩已发布，点击查看最终成绩报告"
+        : "该作业的成绩尚未发布，发布后可在这里查看总分和完整报告"
     : "请先选择一项作业，再查询教师发布的最终成绩"
 );
 const teacherReview = computed(() => {
@@ -317,9 +322,7 @@ async function refresh() {
     ]);
     assignments.value = nextAssignments;
     submissions.value = nextSubmissions;
-    if (!nextAssignments.some((item) => item.id === selectedAssignment.value)) {
-      selectAssignment(nextAssignments[0]);
-    }
+    selectAssignment(nextAssignments.find((item) => item.id === selectedAssignment.value) || nextAssignments[0]);
   } catch (error) {
     ElMessage.error(messageOf(error));
   }
@@ -329,6 +332,8 @@ function selectAssignment(row) {
   gradeRequestId++;
   selectedAssignment.value = row?.id || null;
   grade.value = null;
+  gradeLoading.value = false;
+  if (currentSubmission.value?.status === "published") void loadGrade();
 }
 
 async function upload(uploadFile) {
@@ -367,6 +372,7 @@ async function loadGrade() {
   const assignmentId = selectedAssignment.value;
   if (!assignmentId) return;
   const requestId = ++gradeRequestId;
+  gradeLoading.value = true;
   try {
     const nextGrade = await props.api.get(`/api/v1/grade-publish/my-grade/${assignmentId}`);
     if (requestId === gradeRequestId && String(selectedAssignment.value) === String(assignmentId)) {
@@ -376,6 +382,8 @@ async function loadGrade() {
     if (requestId === gradeRequestId && String(selectedAssignment.value) === String(assignmentId)) {
       ElMessage.error(messageOf(error));
     }
+  } finally {
+    if (requestId === gradeRequestId) gradeLoading.value = false;
   }
 }
 

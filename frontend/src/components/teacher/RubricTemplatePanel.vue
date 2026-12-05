@@ -120,13 +120,19 @@
                 <el-collapse-item v-for="row in group.items" :key="templateForm.items.indexOf(row)" :title="`${row.pointName || '未命名评分点'} · ${row.pointScore} 分 · ${scoringMethodLabel(row.scoringMethod)}`">
                   <div class="rubric-point-card">
                     <el-form label-position="top" class="rubric-point-fields">
-                      <el-form-item label="所属维度"><el-input :model-value="row.dimensionName" @change="row.dimensionName = $event" /></el-form-item>
+                      <el-form-item label="所属维度">
+                        <el-input
+                          :model-value="dimensionDrafts.get(row) ?? row.dimensionName"
+                          @update:model-value="dimensionDrafts.set(row, $event)"
+                          @blur="commitDimension(row)"
+                        />
+                      </el-form-item>
                       <el-form-item label="评分点"><el-input v-model="row.pointName" /></el-form-item>
                       <el-form-item label="满分"><el-input-number v-model="row.pointScore" :min="0.1" :precision="2" controls-position="right" /></el-form-item>
                       <el-form-item label="评分方式">
                         <el-select v-model="row.scoringMethod" placeholder="自动识别">
-                          <el-option label="AI＋规则取平均" value="ai_rule_average" :disabled="`${row.dimensionName} ${row.pointName}`.includes('过程性应用')" />
-                          <el-option label="仅 AI 评分" value="ai_only" />
+                          <el-option label="AI语义＋规则校验" value="ai_semantic" :disabled="`${row.dimensionName} ${row.pointName}`.includes('过程性应用')" />
+                          <el-option label="AI语义评分" value="ai_only" />
                           <el-option label="教师评分" value="manual" />
                         </el-select>
                       </el-form-item>
@@ -157,7 +163,7 @@
 </template>
 
 <script setup>
-import { computed } from "vue";
+import { computed, reactive } from "vue";
 import MetricCard from "../MetricCard.vue";
 import { scoringMethodLabel } from "../../JS/rubric.js";
 
@@ -191,6 +197,14 @@ const templateScoreTotal = computed(() => (props.templateForm.items || []).reduc
   (sum, item) => sum + (Number(item.pointScore) || 0),
   0
 ));
+
+// Keep typing local until blur so regrouping cannot replace the active input.
+const dimensionDrafts = reactive(new WeakMap());
+
+function commitDimension(row) {
+  if (dimensionDrafts.has(row)) row.dimensionName = dimensionDrafts.get(row);
+  dimensionDrafts.delete(row);
+}
 
 function isEnabled(value) {
   return value === true || value === 1;

@@ -307,7 +307,7 @@ class EndToEndWorkflowTests {
                         .content("""
                                 {"assignmentId":%d,"submissionIds":[%d]}
                                 """.formatted(assignmentId, submissionId)))
-                .andExpect(status().isOk())
+                .andExpect(result -> assertThat(result.getResponse().getStatus()).withFailMessage(result.getResponse().getContentAsString()).isEqualTo(200))
                 .andExpect(jsonPath("$.data[0].status").value("success"))
                 .andReturn()
                 .getResponse()
@@ -323,9 +323,13 @@ class EndToEndWorkflowTests {
         assertThat(report.path("llmStatus").asText()).isEqualTo("success");
         assertThat(report.path("keywordStatus").asText()).isEqualTo("success");
         assertThat(report.path("llmScore").decimalValue()).isEqualByComparingTo("85.00");
-        assertThat(report.path("keywordScore").decimalValue()).isGreaterThan(BigDecimal.ZERO);
+        assertThat(report.path("keywordScore").isNull()).isTrue();
+        assertThat(report.path("totalScore").decimalValue()).isEqualByComparingTo("85.00");
         assertThat(report.path("totalScore").decimalValue()).isEqualByComparingTo(report.path("averageScore").decimalValue());
-        assertThat(report.path("reportMarkdown").asText()).contains("并行评分报告", "大模型评分结果", "关键字匹配评分结果");
+        assertThat(report.path("reportMarkdown").asText()).contains("AI 语义评分报告", "大模型评分结果", "语言与 AST 规则证据");
+        assertThat(report.path("reportMarkdown").asText()).containsOnlyOnce("## 语言与 AST 规则证据")
+                .contains("AI 建议总分（最终成绩以教师复核发布为准）", "AI过程性应用: 成功（未配置，不参与计分）")
+                .doesNotContain("- 最终总分:", "AI过程性应用: 成功（0.00/100）");
         String modifiedScores = objectMapper.writeValueAsString(List.of(
                 Map.of("name", "人工复核", "score", 90.5, "max_score", 100, "comment", "运行通过，适当加分。")
         ));
@@ -530,7 +534,7 @@ class EndToEndWorkflowTests {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.length()").value(1))
                 .andExpect(jsonPath("$.data[0].submissionId").value(submissionId))
-                .andExpect(jsonPath("$.data[0].modelName").value("local/Qwen2.5-Coder-7B-Instruct + keyword-rules"));
+                .andExpect(jsonPath("$.data[0].modelName").value("local/Qwen2.5-Coder-7B-Instruct"));
 
         mockMvc.perform(post("/api/v1/grade-publish/push-all")
                         .header("Authorization", bearer(teacherToken))
@@ -1212,7 +1216,7 @@ class EndToEndWorkflowTests {
         TAiReport report = reportMapper.selectOne(new LambdaQueryWrapper<TAiReport>()
                 .eq(TAiReport::getSubmissionId, submissionId)
                 .last("limit 1"));
-        assertThat(report.getModelName()).isEqualTo("local/deepseek-r1:14b + keyword-rules");
+        assertThat(report.getModelName()).isEqualTo("local/deepseek-r1:14b");
         assertThat(report.getLlmStatus()).isEqualTo("success");
         assertThat(report.getKeywordStatus()).isEqualTo("success");
         assertThat(report.getLlmScore()).isEqualByComparingTo("88.00");

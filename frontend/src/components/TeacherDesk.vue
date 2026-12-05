@@ -931,7 +931,7 @@
     <el-dialog v-model="scoringPreviewVisible" class="teacher-workflow-dialog scoring-confirm-dialog" title="确认评分列表" width="720px">
       <div class="dialog-intro">
         <strong>即将发起 {{ scoringSelection.length }} 份并行评分任务</strong>
-        <span>系统会同时生成大模型评分与关键字匹配评分，两种方式都成功后才生成平均分并标记为已评分。</span>
+        <span>系统按评分标准进行代码语义评分，结合语言与 AST 规则证据校验；不按关键词命中率计分。明确的语法要求计入对应评分项，证据不另行计分。</span>
       </div>
       <div class="table-shell dialog-table-shell">
         <el-table :data="scoringSelection" height="300" empty-text="尚未选择待评分提交">
@@ -1189,7 +1189,7 @@
         <el-alert v-if="assignmentDetail.teacherReleaseRequired" title="这是管理员统一发布的总任务，所有任课老师可查看。学生需要等待作业发布到本班后才能查看和提交。" type="info" :closable="false" />
         <el-descriptions :column="1" border>
           <el-descriptions-item label="课程">{{ assignmentDetail.courseName || '—' }}</el-descriptions-item>
-          <el-descriptions-item label="语言">{{ assignmentDetail.language || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="语言">{{ languageLabel(assignmentDetail.language) }}</el-descriptions-item>
           <el-descriptions-item label="可见范围">{{ assignmentDetail.teacherReleaseRequired ? '全体任课老师（学生不可见）' : assignmentClassNames(assignmentDetail).join('、') }}</el-descriptions-item>
           <el-descriptions-item label="作业要求"><div style="white-space: pre-wrap; overflow-wrap: anywhere;">{{ assignmentDetail.description || '未填写作业要求' }}</div></el-descriptions-item>
           <el-descriptions-item :label="assignmentDetail.teacherReleaseRequired ? '参考截止时间（各班另行设置）' : '截止时间'">{{ assignmentDetail.endTime?.replace('T', ' ') || '未设置' }}</el-descriptions-item>
@@ -1224,7 +1224,7 @@ import { scoringMethodLabel } from "../JS/rubric.js";
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { messageOf } from "../JS/api.js";
-import { assignmentClassNames, assignmentOptionLabel, availableAssignmentId, normalizedClassNames } from "../JS/assignment.js";
+import { assignmentClassNames, assignmentOptionLabel, availableAssignmentId, normalizedClassNames, languageLabel } from "../JS/assignment.js";
 import { sumScores } from "../JS/score.js";
 import { renderMarkdown } from "../JS/markdown.js";
 import "../CSS/teacher-workflow-pages.css";
@@ -2241,7 +2241,7 @@ function editRubricTemplate(row) {
     pointName: item.pointName || "",
     pointScore: Number(item.pointScore || 10),
     criteria: item.criteria || "",
-    scoringMethod: item.scoringMethod || "",
+    scoringMethod: item.scoringMethod === "ai_rule_average" ? "ai_semantic" : (item.scoringMethod || ""),
     scoreBands: parseScoreBands(item.scoreBandsJson),
     enabled: item.enabled === undefined ? true : Boolean(item.enabled)
   }));

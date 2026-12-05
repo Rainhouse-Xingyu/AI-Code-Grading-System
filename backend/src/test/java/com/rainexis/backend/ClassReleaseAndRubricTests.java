@@ -479,7 +479,7 @@ class ClassReleaseAndRubricTests {
         assertThat(items.selectCount(new LambdaQueryWrapper<TRubricTemplateItem>().eq(TRubricTemplateItem::getTemplateId, templateId))).isEqualTo(6);
     }
 
-    @Test void mixedScoringAveragesOnlyDualItemsAndKeepsAiOnlyScore() throws Exception {
+    @Test void semanticScoringIgnoresLegacyKeywordGradesAndKeepsAiReasons() throws Exception {
         List<Map<String, Object>> dimensions = List.of(
                 Map.of("name", "知识点", "max_score", 60, "scoring_method", "ai_rule_average"),
                 Map.of("name", "新技术", "max_score", 10, "scoring_method", "ai_only"),
@@ -495,29 +495,55 @@ class ClassReleaseAndRubricTests {
         pending.setLlmStatus("pending"); pending.setKeywordStatus("success"); pending.setAiProcessStatus("pending");
         pending.setKeywordResultJson(json.writeValueAsString(result(List.of(Map.of("name", "知识点", "score", 40, "max_score", 60))))); reports.insert(pending);
         Map<String, Object> callback = new LinkedHashMap<>(result(List.of()));
-        callback.put("source_llm_result", result(List.of(Map.of("name", "知识点", "score", 50, "max_score", 60), Map.of("name", "新技术", "score", 8, "max_score", 10))));
+        callback.put("source_llm_result", result(List.of(Map.of("name", "知识点", "score", 50, "max_score", 60, "comment", "Main.java 第3行：变量使用正确，边界处理扣10分。"), Map.of("name", "新技术", "score", 8, "max_score", 10))));
         callback.put("ai_process_result", result(List.of(Map.of("name", "AI过程性应用", "score", 16, "max_score", 20))));
         TAiTask done = scoring.handleCallback(task.getId(), "success", callback, null);
         assertThat(done.getStatus()).isEqualTo("success");
         TAiReport saved = reports.selectOne(new LambdaQueryWrapper<TAiReport>().eq(TAiReport::getTaskId, task.getId()));
-        assertThat(saved.getTotalScore()).isEqualByComparingTo("69"); // (50+40)/2 + 8 + 16
+        assertThat(saved.getTotalScore()).isEqualByComparingTo("74"); // 50 + 8 + 16; rules never dilute semantic scores.
+        assertThat(saved.getKeywordScore()).isNull();
         JsonNode rows = json.readTree(saved.getScoreDetailJson());
+        assertThat(rows.get(0).path("score").decimalValue()).isEqualByComparingTo("50");
+        assertThat(rows.get(0).path("comment").asText()).contains("Main.java 第3行", "边界处理扣10分");
+        assertThat(rows.get(0).path("scoring_method").asText()).isEqualTo("ai_semantic");
         assertThat(rows.get(1).path("score").decimalValue()).isEqualByComparingTo("8");
         assertThat(rows.get(1).path("rule_score").isNull()).isTrue();
         assertThat(rows.get(3).path("manual_review_required").asBoolean()).isTrue();
     }
 
-    @Test void keywordScoringSkipsAiOnlyItemsAndDoesNotInventFallbackPoints() throws Exception {
+    @Test void evidenceFindsJavaVariablesWithoutRequiringOtherLanguagesOrAwardingPoints() throws Exception {
         String source = "{\"file_tree\":[{\"path\":\"Main.java\",\"content\":\"class Main { int count = 1; }\"}]}";
         String rubric = json.writeValueAsString(Map.of("dimensions", List.of(
                 Map.of("name", "变量", "max_score", 60, "scoring_method", "ai_rule_average"),
                 Map.of("name", "新技术", "max_score", 10, "scoring_method", "ai_only"))));
         Map<String, Object> result = org.springframework.test.util.ReflectionTestUtils.invokeMethod(scoring, "keywordScore", source, rubric);
-        assertThat((List<?>) result.get("dimension_scores")).hasSize(1);
+        assertThat((List<?>) result.get("dimension_scores")).isEmpty();
+        assertThat(result).doesNotContainKey("total_score");
+        assertThat(json.valueToTree(result).path("files").get(0).path("facts").toString()).contains("variable");
+        assertThat(result.get("report_markdown").toString()).doesNotContain("缺失: var", "关键字命中");
         String aiOnly = json.writeValueAsString(Map.of("dimensions", List.of(Map.of("name", "新技术", "max_score", 10, "scoring_method", "ai_only"))));
         Map<String, Object> skipped = org.springframework.test.util.ReflectionTestUtils.invokeMethod(scoring, "keywordScore", source, aiOnly);
         assertThat((List<?>) skipped.get("dimension_scores")).isEmpty();
-        assertThat((BigDecimal) skipped.get("total_score")).isEqualByComparingTo("0");
+        assertThat(skipped).doesNotContainKey("total_score");
+    }
+
+    @Test void evidenceFailureDoesNotBlockACompleteSemanticGrade() throws Exception {
+        TAssignment assignment = new TAssignment(); assignment.setTitle("证据服务异常"); assignment.setTeacherId(1L);
+        assignment.setNormalizedRubricJson(json.writeValueAsString(Map.of("dimensions", List.of(Map.of("name", "知识点", "max_score", 100)))));
+        assignments.insert(assignment);
+        TSubmission submission = new TSubmission(); submission.setAssignmentId(assignment.getId()); submission.setStudentId(1L); submission.setFileUrl("fixture.zip"); submissions.insert(submission);
+        TProjectStructure structure = new TProjectStructure(); structure.setSubmissionId(submission.getId()); structure.setStructureJson("{broken-json"); structures.insert(structure);
+        submission.setProjectStructureId(structure.getId()); submissions.updateById(submission);
+        TAiTask task = new TAiTask(); task.setAssignmentId(assignment.getId()); task.setSubmissionId(submission.getId()); task.setStatus("running"); tasks.insert(task);
+        Map<String, Object> callback = new LinkedHashMap<>(result(List.of()));
+        callback.put("source_llm_result", result(List.of(Map.of("name", "知识点", "score", 90, "max_score", 100))));
+        callback.put("ai_process_result", result(List.of()));
+        assertThat(scoring.handleCallback(task.getId(), "success", callback, null).getStatus()).isEqualTo("success");
+        TAiReport saved = reports.selectOne(new LambdaQueryWrapper<TAiReport>().eq(TAiReport::getTaskId, task.getId()));
+        assertThat(saved.getKeywordStatus()).isEqualTo("failed");
+        assertThat(saved.getTotalScore()).isEqualByComparingTo("90");
+        assertThat(submissions.selectById(submission.getId()).getStatus()).isEqualTo("scored");
+        assertThat(saved.getReportMarkdown()).contains("规则证据校验失败原因");
     }
 
     @Test void selectedSubsetScalesBandDescriptionsWithNormalizedMaximum() throws Exception {

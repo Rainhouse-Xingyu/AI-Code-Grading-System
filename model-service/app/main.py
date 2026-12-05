@@ -13,6 +13,7 @@ import redis.asyncio as redis
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from app.config import config_path, config_value, read_config
+from app.code_evidence import analyze_code, check_citations
 
 try:
     from langchain_core.prompts import ChatPromptTemplate
@@ -189,6 +190,11 @@ async def score(request: ScoreRequest) -> dict[str, Any]:
         return await score_configured(request)
     finally:
         SCORING_CONFIG.reset(token)
+
+
+@app.post("/code-evidence")
+async def code_evidence(request: ScoreRequest) -> dict[str, Any]:
+    return await asyncio.to_thread(analyze_code, request.code_json, request.rubric_json)
 
 
 async def score_configured(request: ScoreRequest) -> dict[str, Any]:
@@ -554,7 +560,7 @@ def split_scoring_rubric(state: dict[str, Any]) -> dict[str, Any]:
     source_rubric = deepcopy(request.rubric_json)
     dimensions = list(source_rubric.get("dimensions") or [])
     source_dimensions = [
-        item for item in dimensions
+        {**item, "scoring_method": "ai_semantic" if item.get("scoring_method") in {None, "", "ai_rule_average"} else item["scoring_method"]} for item in dimensions
         if not is_ai_process_dimension(item) and not is_manual_review_dimension(item)
     ]
     ai_dimensions = [item for item in dimensions if is_ai_process_dimension(item)]
@@ -727,6 +733,10 @@ async def score_with_openai_compatible(
 ) -> dict[str, Any]:
     active_rubric = rubric_json or request.rubric_json
     max_tokens = model_config()["max_tokens"]
+    evidence = None
+    if prompt_kind == "source":
+        evidence = await asyncio.to_thread(analyze_code, request.code_json, active_rubric)
+        request = request.model_copy(update={"code_json": {**request.code_json, "rule_evidence": evidence}})
     prompt = build_prompt(request, active_rubric, prompt_kind)
     body = {
         "model": model,
@@ -795,6 +805,10 @@ async def score_with_openai_compatible(
             status_code=exc.status_code,
             detail=f"{exc.detail}; result_keys=[{keys}]; content_preview={content[:800]}",
         ) from exc
+    if evidence is not None:
+        # Server-generated facts, attached after model output validation.
+        check_citations(result, request.code_json, evidence)
+        result["rule_evidence"] = evidence
     return result
 
 # 工具函数，用于解析模型返回的 JSON 内容
@@ -1044,6 +1058,9 @@ def build_prompt(request: ScoreRequest, rubric_json: dict[str, Any] | None = Non
     if prompt_kind == "ai_process":
         return build_ai_process_prompt(request, active_rubric)
     prompt_code_json = prepare_code_json_for_prompt(request.code_json)
+    if "rule_evidence" not in prompt_code_json:
+        # Analyze full source before prompt truncation.
+        prompt_code_json["rule_evidence"] = analyze_code(request.code_json, active_rubric)
     security_scan = prompt_code_json.get("security_scan", {})
     dependency_json = request.dependency_json or prompt_code_json.get("dependency_graph", {})
     security_instruction = (
@@ -1063,6 +1080,15 @@ def build_prompt(request: ScoreRequest, rubric_json: dict[str, Any] | None = Non
 
 请基于评分标准 JSON、结构化代码 JSON 和依赖关系图进行评分，并只返回一个合法 JSON 对象。
 {security_instruction}
+
+评分原则:
+以教师 Rubric 和代码语义为准。rule_evidence 是按语言解析的 AST 事实，只提供证据，不证明功能正确。
+按每个文件的实际语言评价，不得要求命中其他语言的关键词。变量、函数、循环等应接受满足同一教学目标的替代写法。
+let、const、var 不要求全部出现；明确要求 const、块级作用域、特定循环或禁止 var 时，按实际语义和教师要求评价。
+禁止按关键词命中率计分，禁止将语义分数与规则分数平均。同一问题只按对应要求扣分一次，不额外重复扣分。
+checks 中 satisfied 只证明语法约束满足，violated 按教师明确标准评价，unverified 不等于缺失。
+解析失败、服务不可用或代码截断不能直接作为扣分依据；语言不符应提示教师并按明确标准处理。
+每项 comment 必须说明满足情况、给分/扣分理由并引用实际文件和行号。未运行学生代码时不得声称已通过运行测试。
 
 强制输出要求:
 1. 顶层必须且只能使用这些字段: total_score, dimension_scores, issues, file_analysis, report_markdown, token_usage。
