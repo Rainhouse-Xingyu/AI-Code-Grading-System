@@ -19,7 +19,7 @@ class ModelSourceTests(unittest.IsolatedAsyncioTestCase):
         response = {"model_name": "deepseek-r1:14b", "token_usage": 321}
         with patch.object(
             main,
-            "score_with_openai_compatible",
+            "score_with_workflow",
             new=AsyncMock(return_value=response),
         ):
             result = await main.score_with_local_model(self.request())
@@ -31,7 +31,7 @@ class ModelSourceTests(unittest.IsolatedAsyncioTestCase):
         response = {"model_name": "DeepSeek/DeepSeek-R1", "token_usage": 654}
         with patch.object(
             main,
-            "score_with_openai_compatible",
+            "score_with_workflow",
             new=AsyncMock(return_value=response),
         ):
             result = await main.score_with_deepseek(self.request())

@@ -78,26 +78,35 @@ public class ZipStructureService {
 
     /** 分析ZIP文件：遍历条目 → 过滤代码文件 → 读取内容 → 生成结构JSON和依赖图 */
     public StructureResult analyze(Path zipPath, String language) {
+        return analyze(zipPath, language, Map.of(), Map.of(), "");
+    }
+
+    public StructureResult analyze(Path zipPath, String language, Map<String, Object> rubric, Map<String, Object> scopeConfig, String requirements) {
         try {
-            return analyzeWithCharset(zipPath, language, StandardCharsets.UTF_8);
+            return analyzeWithCharset(zipPath, language, StandardCharsets.UTF_8, rubric, scopeConfig, requirements);
         } catch (BusinessException ex) {
             if (isMalformedZipNameError(ex)) {
-                return analyzeWithCharset(zipPath, language, Charset.forName("GBK"));
+                return analyzeWithCharset(zipPath, language, Charset.forName("GBK"), rubric, scopeConfig, requirements);
             }
             throw ex;
         }
     }
 
-    private StructureResult analyzeWithCharset(Path zipPath, String language, Charset zipCharset) {
+    private StructureResult analyzeWithCharset(Path zipPath, String language, Charset zipCharset, Map<String, Object> rubric, Map<String, Object> scopeConfig, String requirements) {
         List<Map<String, Object>> files = new ArrayList<>();
         List<Map<String, Object>> aiProcessFiles = new ArrayList<>();
+        List<Map<String, Object>> scanInventory = new ArrayList<>();
         List<String> warnings = new ArrayList<>();
         long[] totalSize = {0L};
         try (ZipInputStream zip = new ZipInputStream(java.nio.file.Files.newInputStream(zipPath), zipCharset)) {
             ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {
                 String entryName = normalizeZipPath(entry.getName());
-                if (entry.isDirectory() || entryName.isBlank() || inBlacklistedDirectory(entryName)) {
+                if (entry.isDirectory() || entryName.isBlank()) {
+                    continue;
+                }
+                if (inBlacklistedDirectory(entryName)) {
+                    scanInventory.add(ScoringScopeService.entry(entryName, CodeEvidenceService.language(entryName), "excluded", ScoringScopeService.defaultExclusion(entryName, "")));
                     continue;
                 }
                 String extension = extensionOf(entryName);
@@ -122,14 +131,20 @@ public class ZipStructureService {
                     if (!StandardCharsets.UTF_8.equals(decoded.charset())) {
                         warnings.add("AI 交互 JSON 已从 " + decoded.charset().displayName() + " 转为 UTF-8: " + entryName);
                     }
-                    aiProcessFiles.add(aiProcessFile(entryName, buffer.size(), decoded));
+                    Map<String, Object> interaction = aiProcessFile(entryName, buffer.size(), decoded);
+                    String basename = entryName.substring(entryName.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+                    boolean namedInteraction = basename.matches(".*(?:^|[-_.])(?:ai|chat|conversation|dialogue|interaction|messages)(?:[-_.]|$).*") || basename.contains("交互");
+                    if (((Number) interaction.get("message_count")).intValue() > 0 || namedInteraction) aiProcessFiles.add(interaction);
+                    else scanInventory.add(ScoringScopeService.entry(entryName, "json", "context", "auxiliary_file"));
                     continue;
                 }
                 if (!CODE_EXTENSIONS.contains(extension) && !List.of("", ".txt").contains(extension)) {
+                    scanInventory.add(ScoringScopeService.entry(entryName, CodeEvidenceService.language(entryName), "context", "auxiliary_file"));
                     warnings.add("跳过非代码文件: " + entryName);
                     continue;
                 }
                 if (buffer.size() > MAX_SINGLE_FILE) {
+                    scanInventory.add(ScoringScopeService.entry(entryName, CodeEvidenceService.language(entryName), "excluded", "file_exceeds_size_limit"));
                     warnings.add("跳过超过 1MB 的代码文件: " + entryName);
                     continue;
                 }
@@ -190,8 +205,11 @@ public class ZipStructureService {
         }
         root.put("structure_summary", buildSummary(files));
         root.put("file_tree", files);
+        root.put("scan_inventory", scanInventory);
         root.put("ai_process", buildAiProcessPayload(aiProcessFiles));
-        root.put("dependency_graph", buildDependencyGraph(files));
+        Map<String, Object> scoped = ScoringScopeService.prepare(root, rubric, language, scopeConfig, requirements);
+        root.put("scoring_scope", scoped.get("scoring_scope"));
+        root.put("dependency_graph", buildDependencyGraph(ScoringScopeService.maps(scoped.get("file_tree"))));
         root.put("security_scan", securityScan);
         root.put("warnings", warnings);
         try {
@@ -311,7 +329,7 @@ public class ZipStructureService {
             for (Object item : items) {
                 nested += countJsonMessages(item);
             }
-            return nested == 0 && !items.isEmpty() ? items.size() : nested;
+            return nested;
         }
         if (value instanceof Map<?, ?> map) {
             if (looksLikeMessage(map)) {
@@ -455,7 +473,7 @@ public class ZipStructureService {
     }
 
     /** 分析代码文件间的导入、类、方法调用依赖关系（Java AST / Python / C / C++） */
-    private Map<String, Object> buildDependencyGraph(List<Map<String, Object>> files) {
+    public Map<String, Object> buildDependencyGraph(List<Map<String, Object>> files) {
         List<Map<String, Object>> nodes = new ArrayList<>();
         List<Map<String, Object>> edges = new ArrayList<>();
         List<Map<String, Object>> dependencies = new ArrayList<>();

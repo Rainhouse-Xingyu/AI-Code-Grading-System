@@ -32,6 +32,9 @@ public class DatabaseMigrationConfig {
                 )
                 """);
         createRubricTemplateTables();
+        addColumnIfMissing("t_assignment", "scoring_scope_json", "LONGTEXT");
+        addColumnIfMissing("t_rubric_template", "target_language", "VARCHAR(30)");
+        addColumnIfMissing("t_rubric_template_item", "target_language", "VARCHAR(30)");
         widenAssignmentClassName();
         ensureUserColumns();
         ensureAssignmentRubricColumns();

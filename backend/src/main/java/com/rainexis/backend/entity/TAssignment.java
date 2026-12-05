@@ -22,6 +22,9 @@ import lombok.Setter;
 @ApiModel(value = "TAssignment对象", description = "作业实体")
 public class TAssignment implements Serializable {
 
+    @TableField("scoring_scope_json")
+    private String scoringScopeJson;
+
     @TableField("parent_assignment_id")
     private Long parentAssignmentId;
 

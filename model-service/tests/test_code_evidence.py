@@ -69,21 +69,22 @@ class CodeEvidenceTests(unittest.TestCase):
 
     def test_language_mismatch_is_reported_without_adding_a_penalty(self):
         result = evidence("main.py", "def run():\n    return 1\n", declared="java")
-        self.assertTrue(result["files"][0]["language_mismatch"])
-        self.assertEqual(["python"], result["detected_languages"])
+        self.assertEqual([], result["files"])
+        self.assertTrue(result["review_required"])
+        self.assertEqual(["java"], result["scoring_scope"]["target_languages"])
         self.assertNotIn("score", result)
-        self.assertIn("教师指定语言 java", result["report_markdown"])
+        self.assertIn("非目标语言", result["report_markdown"])
 
-    def test_source_detects_python_even_with_misleading_extension(self):
+    def test_failed_parse_does_not_change_the_selected_language(self):
         result = evidence("wrong.java", "def run():\n    return 1\n")
-        self.assertEqual("python", result["files"][0]["language"])
-        self.assertEqual("source_ast", result["files"][0]["language_source"])
+        self.assertEqual("java", result["files"][0]["language"])
+        self.assertEqual("unverified", result["files"][0]["status"])
 
     def test_mixed_languages_keep_independent_facts(self):
-        result = analyze_code({"declared_language": "auto", "file_tree": [
+        result = analyze_code({"declared_language": "mixed", "file_tree": [
             {"path": "main.js", "content": "const a = 1;"},
             {"path": "main.py", "content": "a = 1\n"},
-        ]}, {})
+        ]}, {"scoring_scope": {"target_languages": ["javascript", "python"]}})
         self.assertEqual(["javascript", "python"], result["detected_languages"])
         self.assertFalse(result["review_required"])
 

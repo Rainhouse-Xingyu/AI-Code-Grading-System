@@ -55,11 +55,17 @@
               <el-form-item label="语言">
                 <el-select v-model="assignmentForm.language" :disabled="isPublishedAssignment" placeholder="选择语言">
                   <el-option label="自动识别" value="auto" />
+                  <el-option label="多语言联合评分" value="mixed" />
                   <el-option label="Java" value="java" />
                   <el-option label="Python" value="python" />
                   <el-option label="C" value="c" />
                   <el-option label="C++" value="cpp" />
                   <el-option label="JavaScript" value="javascript" />
+                </el-select>
+              </el-form-item>
+              <el-form-item v-if="assignmentForm.language === 'mixed'" label="目标语言（可多选）">
+                <el-select v-model="assignmentForm.targetLanguages" multiple :disabled="isPublishedAssignment" placeholder="选择参与评分的语言">
+                  <el-option v-for="language in ['java', 'javascript', 'python', 'c', 'cpp']" :key="language" :label="languageLabel(language)" :value="language" />
                 </el-select>
               </el-form-item>
               <el-form-item v-if="!assignmentForm.teacherReleaseRequired" label="发布班级" class="assignment-class-field">
@@ -141,6 +147,13 @@
               <strong>评分设置</strong>
               <span>从全局模板中选择本次使用的评分点</span>
             </div>
+            <el-alert title="目标语言和评分点的语言绑定决定评分范围。第三方依赖、构建产物及自动生成代码默认排除；其他语言只记录为辅助上下文，不用于知识点加分或扣分。" type="info" :closable="false" />
+            <el-form-item label="额外排除路径">
+              <el-input v-model="assignmentForm.excludedPaths" type="textarea" :rows="2" :disabled="isPublishedAssignment" placeholder="每行一个项目相对路径或通配符，例如 external/**、**/*.min.js" />
+            </el-form-item>
+            <el-form-item label="教师基础代码路径（整文件不计分）">
+              <el-input v-model="assignmentForm.starterPaths" type="textarea" :rows="2" :disabled="isPublishedAssignment" placeholder="每行一个路径，例如 src/starter/**。需要评价学生修改的文件请不要整文件排除。" />
+            </el-form-item>
             <el-form-item label="评分模板" class="assignment-template-field">
               <el-select
                 v-model="assignmentForm.rubricTemplateId"

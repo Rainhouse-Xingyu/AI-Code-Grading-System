@@ -33,7 +33,7 @@ npm run dev
 
 默认前端地址是 `http://localhost:5173`，后端地址是 `http://localhost:8080`。后端默认连接 MySQL；自动化测试会显式使用 H2 隔离环境。前端采用 `Vue3 + Vite + Element Plus`，使用 JavaScript，不使用 TypeScript。
 
-后端启动会检查并补齐旧库缺失的评分报告字段（包括 V1.12/V1.13 的并行评分与 AI 过程评分字段），可重复启动；升级时不重算已有成绩。测试旧库升级时需覆盖“已有提交及评分任务”的场景，空表查询不能发现所有缺失字段。
+后端启动会检查并补齐旧库缺失的评分报告字段（包括 V1.12/V1.13 的并行评分与 AI 过程评分字段及 V1.15 的语言、评分范围字段），可重复启动；升级时不重算已有成绩。测试旧库升级时需覆盖“已有提交及评分任务”的场景，空表查询不能发现所有缺失字段。
 
 前端目录约定：
 
@@ -76,7 +76,7 @@ docker compose --profile local-inference up --build
 - `REDIS_PASSWORD` 会同时传给 Redis、后端和 Python worker。
 - `STORAGE_ROOT` 是后端文件存储根目录，Linux 推荐 `/data/ai-grading`，Windows 可使用 `D:/ai-grading`；Compose 会绑定挂载到容器 `/data/ai-grading`。
 - `LOCAL_AI_BASE_URL`、`LOCAL_AI_MODEL`、`LOCAL_AI_API_KEY` 用于 DeepSeek 失败后的 OpenAI 兼容 fallback 模型。
-- `AI_ENABLE_REMOTE=false` 时，AI 服务使用确定性的 fallback 评分，便于离线演示。
+- `AI_ENABLE_REMOTE=false` 且未配置可用本地模型时，仅生成统一范围的 AST 证据和待复核报告，不估算成绩。
 - 后端与模型服务的评分回调必须使用相同的 `AI_CALLBACK_SECRET`，请求头为 `X-AI-Callback-Secret`。Compose 未单独配置时沿用 `JWT_SECRET`；上线应设置随机密钥。升级此版本需同时重建 `backend` 与 `model-service`，旧 worker 不带回调密钥会被拒绝。
 - `LOCAL_AI_BASE_URL` 可指向局域网 GPU 推理服务的 OpenAI 兼容接口；不要指向 `model-service` 自身端口。
 - `AI_PROMPT_FULL_CODE_CHAR_LIMIT` / `AI_PROMPT_CORE_CODE_CHAR_LIMIT` 默认 `8000` / `30000`，控制评分 Prompt 的代码截取策略；超大项目默认每个文件保留前 `100` 行。
@@ -87,6 +87,27 @@ docker compose --profile local-inference up --build
 ```bash
 docker compose up -d --force-recreate model-service
 ```
+
+## 多语言项目评分范围
+
+保留现有 AST 解析器，由后端先生成 `scope-v1` 文件清单，再供 AST、同步模型、队列 worker 与降级机制使用。教师作业语言优先；模板可设置默认语言，评分点可单独绑定 Java、JavaScript、Python、C、C++。联合评分在作业选择“多语言联合评分”，勾选目标语言，并在模板为各评分点绑定语言；不同文件范围分开调用模型，最后按原分值合计。
+
+- `file_tree` 评分副本只包含有效的学生源码，其他语言与 HTML/CSS/配置文件只提供元信息背景；原始扫描记录保留供代码查看。
+- 默认排除第三方目录、构建产物、压缩包、自动生成标记。额外目录和教师基础代码可在作业编辑页按项目相对路径配置，支持 `**`、`*`、`?` 通配符；基础代码按整文件排除，需要评价学生修改的文件不能整文件排除。非标准位置的外部代码应由教师补充排除路径。
+- 旧模板按作业要求和项目结构识别。语言不明确、维度绑定冲突或没有有效目标源码时，保留范围报告、分数为空并等待教师复核；历史已发布成绩不自动重算。
+- AST 解析失败记录 `unverified`，不会推断知识点缺失，也不会切换另一语言强行解析；模型结合相同范围源码分析，证据不足时提示复核。模型均不可用时不生成固定分数。
+- 报告记录目标语言、语言来源、各维度文件、排除原因和 AST 文件/行号。回调校验 `scope_id`，拒绝范围不符的 worker 结果；升级须同时更新后端和模型服务。
+
+回归数据位于 `model-service/tests/fixtures/scoring_scope_cases.json`，后端与 worker 共用，覆盖纯 Java、混合项目、第三方代码、基础代码、解析失败及联合评分。
+
+在项目根目录运行：
+
+```bash
+(cd backend && ./mvnw test -q)
+(cd frontend && npm test && npm run build)
+(cd model-service && python -m unittest discover -s tests -v)
+```
+
 
 ## 常用验收命令
 

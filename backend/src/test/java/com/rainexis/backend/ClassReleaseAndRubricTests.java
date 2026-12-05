@@ -80,6 +80,33 @@ class ClassReleaseAndRubricTests {
                 "selectedRubricItemIds", List.of(template.path("items").get(0).path("id").asLong())));
     }
 
+    @Test void languageBindingsAndScopeSurviveTemplateSnapshotAndClassRelease() throws Exception {
+        JsonNode template = postJson("/api/v1/rubric-templates", admin, Map.of(
+                "templateName", "多语言范围", "targetLanguage", "java", "items", List.of(
+                Map.of("dimensionName", "知识点", "pointName", "方法", "pointScore", 50),
+                Map.of("dimensionName", "知识点", "pointName", "方法", "pointScore", 50, "targetLanguage", "javascript"))));
+        assertThat(template.path("targetLanguage").asText()).isEqualTo("java");
+        List<Long> selected = new ArrayList<>(); template.path("items").forEach(item -> selected.add(item.path("id").asLong()));
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("title", "Java 与 JS 联合评分"); payload.put("language", "mixed");
+        payload.put("targetLanguages", List.of("java", "javascript")); payload.put("excludedPaths", List.of("external/**"));
+        payload.put("starterPaths", List.of("src/starter/**")); payload.put("teacherReleaseRequired", true);
+        payload.put("published", true); payload.put("rubricTemplateId", template.path("id").asLong()); payload.put("selectedRubricItemIds", selected);
+        JsonNode master = postJson("/api/v1/assignments", admin, payload);
+        JsonNode rubric = json.readTree(master.path("normalizedRubricJson").asText());
+        assertThat(rubric.path("dimensions")).hasSize(2);
+        assertThat(rubric.path("dimensions").get(0).path("target_language").asText()).isEqualTo("java");
+        assertThat(rubric.path("dimensions").get(1).path("target_language").asText()).isEqualTo("javascript");
+        assertThat(rubric.path("dimensions").get(0).path("name").asText()).isNotEqualTo(rubric.path("dimensions").get(1).path("name").asText());
+        JsonNode child = postJson("/api/v1/assignments/" + master.path("id").asLong() + "/class-release", teacherA,
+                Map.of("className", classA, "endTime", LocalDateTime.now().plusDays(1).toString()));
+        assertThat(child.path("scoringScopeJson").asText()).isEqualTo(master.path("scoringScopeJson").asText());
+        assertThat(child.path("normalizedRubricJson").asText()).isEqualTo(master.path("normalizedRubricJson").asText());
+        JsonNode scope = json.readTree(child.path("scoringScopeJson").asText());
+        assertThat(scope.path("starter_paths").get(0).asText()).isEqualTo("src/starter/**");
+        assertThat(scope.path("target_languages")).hasSize(2);
+    }
+
     @Test void beijingStartTimeIsHiddenInUtcAndVisibleWithApplicationTimeZone() throws Exception {
         // 即使 JVM 以 UTC 启动，生产入口也必须在 Spring 启动前统一业务时区。
         assertThat(ZoneId.systemDefault()).isEqualTo(ZoneId.of(BackendApplication.APP_TIME_ZONE));
@@ -532,7 +559,7 @@ class ClassReleaseAndRubricTests {
         assignment.setNormalizedRubricJson(json.writeValueAsString(Map.of("dimensions", List.of(Map.of("name", "知识点", "max_score", 100)))));
         assignments.insert(assignment);
         TSubmission submission = new TSubmission(); submission.setAssignmentId(assignment.getId()); submission.setStudentId(1L); submission.setFileUrl("fixture.zip"); submissions.insert(submission);
-        TProjectStructure structure = new TProjectStructure(); structure.setSubmissionId(submission.getId()); structure.setStructureJson("{broken-json"); structures.insert(structure);
+        TProjectStructure structure = new TProjectStructure(); structure.setSubmissionId(submission.getId()); structure.setStructureJson("{\"declared_language\":\"java\",\"file_tree\":[{\"path\":\"Main.java\",\"content\":\"class Main { int x =\"}]}"); structures.insert(structure);
         submission.setProjectStructureId(structure.getId()); submissions.updateById(submission);
         TAiTask task = new TAiTask(); task.setAssignmentId(assignment.getId()); task.setSubmissionId(submission.getId()); task.setStatus("running"); tasks.insert(task);
         Map<String, Object> callback = new LinkedHashMap<>(result(List.of()));
@@ -540,10 +567,10 @@ class ClassReleaseAndRubricTests {
         callback.put("ai_process_result", result(List.of()));
         assertThat(scoring.handleCallback(task.getId(), "success", callback, null).getStatus()).isEqualTo("success");
         TAiReport saved = reports.selectOne(new LambdaQueryWrapper<TAiReport>().eq(TAiReport::getTaskId, task.getId()));
-        assertThat(saved.getKeywordStatus()).isEqualTo("failed");
+        assertThat(saved.getKeywordResultJson()).contains("unverified");
         assertThat(saved.getTotalScore()).isEqualByComparingTo("90");
         assertThat(submissions.selectById(submission.getId()).getStatus()).isEqualTo("scored");
-        assertThat(saved.getReportMarkdown()).contains("规则证据校验失败原因");
+        assertThat(saved.getReportMarkdown()).contains("解析失败");
     }
 
     @Test void selectedSubsetScalesBandDescriptionsWithNormalizedMaximum() throws Exception {

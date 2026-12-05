@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS t_assignment (
   rubric_template_id BIGINT,
   selected_rubric_item_ids LONGTEXT,
   normalized_rubric_json LONGTEXT,
+  scoring_scope_json LONGTEXT,
   parent_assignment_id BIGINT,
   teacher_release_required TINYINT DEFAULT 0,
   semester_id BIGINT,
@@ -121,6 +122,7 @@ CREATE TABLE IF NOT EXISTS t_rubric_template (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   template_name VARCHAR(100) NOT NULL,
   description LONGTEXT,
+  target_language VARCHAR(30),
   enabled TINYINT DEFAULT 1,
   created_by BIGINT,
   updated_by BIGINT,
@@ -139,6 +141,7 @@ CREATE TABLE IF NOT EXISTS t_rubric_template_item (
   point_ratio DECIMAL(8,4),
   criteria LONGTEXT,
   scoring_method VARCHAR(30),
+  target_language VARCHAR(30),
   score_bands_json LONGTEXT,
   enabled TINYINT DEFAULT 1,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP

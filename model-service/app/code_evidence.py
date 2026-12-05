@@ -8,6 +8,7 @@ from importlib import import_module
 from pathlib import PurePosixPath
 import re
 from typing import Any
+from app.scoring_scope import ensure_scope
 
 EXTENSIONS = {".java": "java", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".py": "python", ".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp", ".hpp": "cpp"}
 LANGUAGES = ("java", "javascript", "python", "c", "cpp")
@@ -90,7 +91,7 @@ def _analyze_file(item: dict[str, Any], declared: str) -> dict[str, Any]:
         # Ambiguous valid syntax follows the file's language; source-based
         # detection is used for missing/misleading extensions, never declaration alone.
         candidates = []
-        if tree is None or tree.root_node.has_error:
+        if not item.get("language_locked") and (tree is None or tree.root_node.has_error):
             for language in LANGUAGES:
                 candidate = _parse(content, language)
                 if not candidate.root_node.has_error:
@@ -135,6 +136,8 @@ def _analyze_file(item: dict[str, Any], declared: str) -> dict[str, Any]:
 
 
 def analyze_code(code_json: dict[str, Any], rubric_json: dict[str, Any]) -> dict[str, Any]:
+    code_json = ensure_scope(code_json, rubric_json)
+    scope = code_json["scoring_scope"]
     declared = normalize_language(code_json.get("declared_language", code_json.get("language")))
     files = [_analyze_file(item, declared) for item in code_json.get("file_tree", []) if isinstance(item, dict)]
     verified = [item for item in files if item["status"] == "verified"]
@@ -150,7 +153,8 @@ def analyze_code(code_json: dict[str, Any], rubric_json: dict[str, Any]) -> dict
                 checks.append({"dimension": dimension.get("name"), "requirement": requirement, "status": "unverified", "reason": "语法约束格式无效。"})
                 continue
             language = normalize_language(requirement.get("language"))
-            relevant = [item for item in files if not language or item["language"] == language]
+            binding = next((item for item in scope["dimension_scopes"] if item["name"] == dimension.get("name")), None)
+            relevant = [item for item in files if (not language or item["language"] == language) and (binding is None or item["file"] in binding["scoring_files"])]
             known = [item for item in relevant if item["status"] == "verified"]
             syntax = set().union(*(set(item["syntax"]) for item in known))
             values = [requirement.get(key, []) for key in ("any_of", "all_of", "none_of")]
@@ -163,7 +167,7 @@ def analyze_code(code_json: dict[str, Any], rubric_json: dict[str, Any]) -> dict
             if not valid or not complete or not supported or not supported <= SYNTAX:
                 status = "unverified"
             checks.append({"dimension": dimension.get("name"), "requirement": requirement, "status": status, "observed_syntax": sorted(syntax), "reason": "只验证明确的语法约束；使用是否正确仍由语义评分判断。同一要求只计一次扣分。"})
-    lines = ["## 语言与 AST 规则证据", "", "证据用于辅助语义评分，不按关键词命中率计分，不与 AI 分数取平均。", ""]
+    lines = [scope["report_markdown"], "", "## 语言与 AST 规则证据", "", "证据用于辅助语义评分，不按关键词命中率计分，不与 AI 分数取平均。", ""]
     for item in files:
         lines.append(f"- {item['file']}：{item['language']}，{'AST 已解析' if item['status'] == 'verified' else '无法验证'}。")
         if item.get("reason"):
@@ -174,4 +178,4 @@ def analyze_code(code_json: dict[str, Any], rubric_json: dict[str, Any]) -> dict
             lines.append(f"  - {CONCEPT_NAMES[fact['concept']]}：第 {fact['line']} 行（{fact['node_type']}）。")
     for check in checks:
         lines.append(f"- {check['dimension']}：语法约束 {check['status']}，{check['requirement']}。")
-    return {"version": "semantic-v1", "model_name": "language-ast-evidence", "model_source": "evidence", "declared_language": declared or "auto", "detected_languages": languages, "files": files, "checks": checks, "dimension_scores": [], "review_required": not files or len(verified) != len(files) or any(item.get("language_mismatch") for item in files) or any(check["status"] != "satisfied" for check in checks), "report_markdown": "\n".join(lines)}
+    return {"version": "semantic-v1", "scoring_scope": scope, "scope_id": scope["scope_id"], "model_name": "language-ast-evidence", "model_source": "evidence", "declared_language": declared or "auto", "detected_languages": languages, "files": files, "checks": checks, "dimension_scores": [], "review_required": scope["review_required"] or not files or len(verified) != len(files) or any(item.get("language_mismatch") for item in files) or any(check["status"] != "satisfied" for check in checks), "report_markdown": "\n".join(lines)}

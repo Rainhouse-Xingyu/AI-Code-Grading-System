@@ -37,9 +37,10 @@ public final class CodeEvidenceService {
 
     public static Map<String, Object> localEvidence(Map<String, Object> structure) {
         List<Map<String, Object>> files = new ArrayList<>();
-        StringBuilder markdown = new StringBuilder("## 语言与 AST 规则证据\n\n证据辅助语义评分，不生成关键词分数，不与 AI 分数取平均。\n\n");
+        Map<String, Object> scope = ScoringScopeService.map(structure.get("scoring_scope"));
+        StringBuilder markdown = new StringBuilder(scope.getOrDefault("report_markdown", "").toString()).append("\n\n## 语言与 AST 规则证据\n\n证据辅助语义评分，不生成关键词分数，不与 AI 分数取平均。\n\n");
         String declared = String.valueOf(structure.getOrDefault("declared_language", structure.getOrDefault("language", "auto")));
-        boolean reviewRequired = false;
+        boolean reviewRequired = Boolean.TRUE.equals(scope.get("review_required"));
         if (structure.get("file_tree") instanceof List<?> tree) {
             for (Object value : tree) {
                 if (!(value instanceof Map<?, ?> file)) continue;
@@ -87,8 +88,10 @@ public final class CodeEvidenceService {
                         .append(": 第 ").append(fact.get("line")).append(" 行（").append(fact.get("node_type")).append("）\n");
             }
         }
-        return new LinkedHashMap<>(Map.of("version", "semantic-v1", "model_name", "language-ast-evidence", "model_source", "evidence",
+        Map<String, Object> result = new LinkedHashMap<>(Map.of("version", "semantic-v1", "model_name", "language-ast-evidence", "model_source", "evidence",
                 "files", files, "dimension_scores", List.of(), "review_required", reviewRequired || files.isEmpty(), "report_markdown", markdown.toString()));
+        result.put("scoring_scope", scope); result.put("scope_id", scope.getOrDefault("scope_id", ""));
+        return result;
     }
 
     private static Map<String, Object> fact(Node node, String concept, String path) {

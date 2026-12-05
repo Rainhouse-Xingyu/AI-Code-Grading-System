@@ -6,6 +6,7 @@ import com.rainexis.backend.common.ApiResponse;
 import com.rainexis.backend.common.BusinessException;
 import com.rainexis.backend.entity.TAssignment;
 import com.rainexis.backend.entity.TRubricTemplateItem;
+import com.rainexis.backend.entity.TRubricTemplate;
 import com.rainexis.backend.entity.TSubmission;
 import com.rainexis.backend.entity.TUser;
 import com.rainexis.backend.mapper.TAiLogMapper;
@@ -17,6 +18,7 @@ import com.rainexis.backend.mapper.TProjectStructureMapper;
 import com.rainexis.backend.mapper.TRubricDimensionItemMapper;
 import com.rainexis.backend.mapper.TRubricMapper;
 import com.rainexis.backend.mapper.TRubricTemplateItemMapper;
+import com.rainexis.backend.mapper.TRubricTemplateMapper;
 import com.rainexis.backend.mapper.TSubmissionMapper;
 import com.rainexis.backend.mapper.TTeacherReviewMapper;
 import com.rainexis.backend.mapper.TUserMapper;
@@ -28,6 +30,7 @@ import com.rainexis.backend.service.business.AssignmentDownloadService;
 import com.rainexis.backend.service.business.RubricDimensionItemService;
 import com.rainexis.backend.service.business.RubricTemplateStructureService;
 import com.rainexis.backend.service.business.RubricScoringPolicy;
+import com.rainexis.backend.service.business.ScoringScopeService;
 import com.rainexis.backend.service.business.ScoreSheetExportService;
 import com.rainexis.backend.service.business.SemesterService;
 import com.rainexis.backend.service.business.SubmissionCleanupService;
@@ -77,6 +80,7 @@ public class AssignmentApiController {
     private final TRubricMapper rubricMapper;
     private final TRubricDimensionItemMapper rubricDimensionItemMapper;
     private final TRubricTemplateItemMapper templateItemMapper;
+    private final TRubricTemplateMapper templateMapper;
     private final AccessControlService accessControlService;
     private final AssignmentClassService assignmentClassService;
     private final AssignmentDownloadService assignmentDownloadService;
@@ -98,7 +102,7 @@ public class AssignmentApiController {
                                    TGradePublishMapper publishMapper,
                                    TRubricMapper rubricMapper,
                                    TRubricDimensionItemMapper rubricDimensionItemMapper,
-                                   TRubricTemplateItemMapper templateItemMapper,
+                                   TRubricTemplateItemMapper templateItemMapper, TRubricTemplateMapper templateMapper,
                                    AccessControlService accessControlService,
                                    AssignmentClassService assignmentClassService,
                                    AssignmentDownloadService assignmentDownloadService,
@@ -119,6 +123,7 @@ public class AssignmentApiController {
         this.rubricMapper = rubricMapper;
         this.rubricDimensionItemMapper = rubricDimensionItemMapper;
         this.templateItemMapper = templateItemMapper;
+        this.templateMapper = templateMapper;
         this.accessControlService = accessControlService;
         this.assignmentClassService = assignmentClassService;
         this.assignmentDownloadService = assignmentDownloadService;
@@ -187,7 +192,12 @@ public class AssignmentApiController {
         assignment.setTitle(request.title());
         assignment.setCourseName(cleanText(request.courseName()));
         assignment.setDescription(request.description());
-        assignment.setLanguage(request.language());
+        String targetLanguage = ScoringScopeService.normalizeLanguage(request.language());
+        if (!targetLanguage.isBlank() && !java.util.Set.of("auto", "mixed", "java", "javascript", "python", "c", "cpp").contains(targetLanguage)) throw BusinessException.badRequest("作业目标语言无效");
+        assignment.setLanguage(targetLanguage.isBlank() ? null : targetLanguage);
+        try { assignment.setScoringScopeJson(objectMapper.writeValueAsString(ScoringScopeService.configuration(request.targetLanguages(), request.excludedPaths(), request.starterPaths()))); }
+        catch (BusinessException ex) { throw ex; }
+        catch (Exception ex) { throw BusinessException.badRequest("评分范围配置格式不正确"); }
         assignment.setClassName(String.join(",", classNames));
         assignment.setTeacherId(AuthContext.get().id());
         assignment.setSemesterId(semesterService.current().getId());
@@ -239,7 +249,12 @@ public class AssignmentApiController {
         assignment.setTeacherReleaseRequired(Boolean.TRUE.equals(request.teacherReleaseRequired()));
         assignment.setCourseName(cleanText(request.courseName()));
         assignment.setDescription(request.description());
-        assignment.setLanguage(request.language());
+        String targetLanguage = ScoringScopeService.normalizeLanguage(request.language());
+        if (!targetLanguage.isBlank() && !java.util.Set.of("auto", "mixed", "java", "javascript", "python", "c", "cpp").contains(targetLanguage)) throw BusinessException.badRequest("作业目标语言无效");
+        assignment.setLanguage(targetLanguage.isBlank() ? null : targetLanguage);
+        try { assignment.setScoringScopeJson(objectMapper.writeValueAsString(ScoringScopeService.configuration(request.targetLanguages(), request.excludedPaths(), request.starterPaths()))); }
+        catch (BusinessException ex) { throw ex; }
+        catch (Exception ex) { throw BusinessException.badRequest("评分范围配置格式不正确"); }
         assignment.setClassName(String.join(",", classNames));
         assignment.setStartTime(request.startTime());
         assignment.setEndTime(request.endTime());
@@ -515,6 +530,8 @@ public class AssignmentApiController {
         if (request.selectedRubricItemIds().stream().anyMatch(id -> available.stream().noneMatch(item -> item.getId().equals(id)))) {
             throw BusinessException.badRequest("评分模板中存在无效或停用的评分点");
         }
+        TRubricTemplate selectedTemplate = templateMapper.selectById(request.rubricTemplateId());
+        for (TRubricTemplateItem item : available) if ((item.getTargetLanguage() == null || item.getTargetLanguage().isBlank()) && selectedTemplate != null) item.setTargetLanguage(selectedTemplate.getTargetLanguage());
         List<TRubricTemplateItem> selected = templateStructureService.normalize(available).stream()
                 .filter(item -> item.getLegacyItemIds().stream().anyMatch(request.selectedRubricItemIds()::contains)).toList();
         try {
@@ -569,6 +586,7 @@ public class AssignmentApiController {
         }
         List<Map<String, Object>> dimensions = new ArrayList<>();
         BigDecimal normalizedSum = BigDecimal.ZERO;
+        java.util.Set<String> dimensionNames = new java.util.HashSet<>();
         for (int i = 0; i < selected.size(); i++) {
             TRubricTemplateItem item = selected.get(i);
             BigDecimal maxScore = i == selected.size() - 1
@@ -589,12 +607,17 @@ public class AssignmentApiController {
             catch (Exception ex) { throw BusinessException.badRequest("评分档位归一化失败"); }
             templateStructureService.prepare(normalizedItem);
             Map<String, Object> dimension = new LinkedHashMap<>();
-            dimension.put("name", item.getDimensionName() + " - " + item.getPointName());
+            String baseName = item.getDimensionName() + " - " + item.getPointName();
+            String name = selected.stream().filter(other -> (other.getDimensionName() + " - " + other.getPointName()).equals(baseName)).count() > 1
+                    ? baseName + " [" + (item.getTargetLanguage() == null || item.getTargetLanguage().isBlank() ? "继承作业" : item.getTargetLanguage()) + "]" : baseName;
+            if (!dimensionNames.add(name)) { name += " #" + (i + 1); dimensionNames.add(name); }
+            dimension.put("name", name);
             dimension.put("original_score", item.getPointScore());
             dimension.put("weight", maxScore);
             dimension.put("max_score", maxScore);
             dimension.put("criteria", normalizedItem.getCriteria());
             dimension.put("scoring_method", item.getScoringMethod());
+            if (item.getTargetLanguage() != null && !item.getTargetLanguage().isBlank()) dimension.put("target_language", item.getTargetLanguage());
             dimension.put("scoring_bands", scaledBands);
             if (isManualReviewItem(item)) {
                 dimension.put("manual_review_required", true);
@@ -624,7 +647,7 @@ public class AssignmentApiController {
                                     LocalDateTime startTime,
                                     LocalDateTime endTime, String latePolicy, Integer latePenaltyPercent, boolean published,
                                     Long rubricTemplateId, List<Long> selectedRubricItemIds, Boolean teacherReleaseRequired,
-                                    OwnClassReleaseRequest ownClassRelease) {
+                                    OwnClassReleaseRequest ownClassRelease, List<String> targetLanguages, List<String> excludedPaths, List<String> starterPaths) {
     }
 
     public record OwnClassReleaseRequest(List<String> classNames, LocalDateTime startTime, LocalDateTime endTime) {}
@@ -680,6 +703,7 @@ public class AssignmentApiController {
         child.setCourseName(master.getCourseName());
         child.setDescription(master.getDescription());
         child.setLanguage(master.getLanguage());
+        child.setScoringScopeJson(master.getScoringScopeJson());
         child.setParentAssignmentId(master.getId());
         child.setTeacherReleaseRequired(false);
         child.setClassName(request.className());

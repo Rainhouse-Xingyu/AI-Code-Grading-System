@@ -22,9 +22,17 @@ class DatabaseMigrationConfigTests {
                 "llm_result_json", "keyword_result_json", "ai_process_result_json");
         columns.forEach(column -> jdbc.execute("ALTER TABLE t_ai_report DROP COLUMN " + column));
         jdbc.update("INSERT INTO t_ai_report (id, submission_id, model_name, total_score, report_markdown) VALUES (1, 1, 'legacy', 88, '旧报告')");
+        jdbc.execute("ALTER TABLE t_assignment DROP COLUMN scoring_scope_json");
+        jdbc.execute("ALTER TABLE t_rubric_template DROP COLUMN target_language");
+        jdbc.execute("ALTER TABLE t_rubric_template_item DROP COLUMN target_language");
         DatabaseMigrationConfig migration = new DatabaseMigrationConfig(jdbc);
         migration.migrate();
         migration.migrate();
+        assertThatCode(() -> {
+            jdbc.queryForList("SELECT scoring_scope_json FROM t_assignment");
+            jdbc.queryForList("SELECT target_language FROM t_rubric_template");
+            jdbc.queryForList("SELECT target_language FROM t_rubric_template_item");
+        }).doesNotThrowAnyException();
         assertThatCode(() -> jdbc.queryForList("SELECT " + String.join(",", columns) + " FROM t_ai_report"))
                 .doesNotThrowAnyException();
         assertThat(jdbc.queryForObject("SELECT total_score FROM t_ai_report WHERE id=1", java.math.BigDecimal.class))

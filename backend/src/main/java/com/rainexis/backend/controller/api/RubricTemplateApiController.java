@@ -74,6 +74,7 @@ public class RubricTemplateApiController {
         TRubricTemplate template = new TRubricTemplate();
         template.setTemplateName(request.templateName());
         template.setDescription(request.description());
+        template.setTargetLanguage(validTargetLanguage(request.targetLanguage()));
         template.setEnabled(request.enabled() == null || request.enabled() ? (byte) 1 : (byte) 0);
         template.setCreatedBy(AuthContext.get().id());
         template.setUpdatedBy(AuthContext.get().id());
@@ -95,7 +96,7 @@ public class RubricTemplateApiController {
                 firstText(templateName, cleanFilename(file.getOriginalFilename()), "评分模板"),
                 "由文件导入：" + (file.getOriginalFilename() == null ? "评分标准文件" : file.getOriginalFilename()),
                 enabled,
-                parsedItems(parsed)
+                parsedItems(parsed), null
         );
         return create(request);
     }
@@ -107,6 +108,7 @@ public class RubricTemplateApiController {
         TRubricTemplate template = requiredTemplate(id);
         template.setTemplateName(request.templateName());
         template.setDescription(request.description());
+        template.setTargetLanguage(validTargetLanguage(request.targetLanguage()));
         template.setEnabled(request.enabled() == null || request.enabled() ? (byte) 1 : (byte) 0);
         template.setUpdatedBy(AuthContext.get().id());
         template.setUpdatedAt(LocalDateTime.now());
@@ -178,6 +180,7 @@ public class RubricTemplateApiController {
             record.setPointScore(item.pointScore());
             record.setPointRatio(item.pointScore().multiply(BigDecimal.valueOf(100)).divide(total, 4, RoundingMode.HALF_UP));
             record.setCriteria(item.criteria());
+            record.setTargetLanguage(validTargetLanguage(item.targetLanguage()));
             record.setScoringMethod(item.scoringMethod());
             record.setScoreBandsJson(item.scoreBandsJson());
             structureService.prepare(record);
@@ -193,6 +196,7 @@ public class RubricTemplateApiController {
         payload.put("id", template.getId());
         payload.put("templateName", template.getTemplateName());
         payload.put("description", template.getDescription());
+        payload.put("targetLanguage", template.getTargetLanguage());
         payload.put("enabled", Byte.valueOf((byte) 1).equals(template.getEnabled()));
         payload.put("items", templateItems(template.getId()));
         payload.put("createdAt", template.getCreatedAt());
@@ -232,12 +236,12 @@ public class RubricTemplateApiController {
                                 itemCriteria,
                                 true, null,
                                 (item.has("scoring_bands") ? item.path("scoring_bands") : dimension.path("scoring_bands")).isArray()
-                                        ? (item.has("scoring_bands") ? item.path("scoring_bands") : dimension.path("scoring_bands")).toString() : null
+                                        ? (item.has("scoring_bands") ? item.path("scoring_bands") : dimension.path("scoring_bands")).toString() : null, null
                         ));
                     }
                 } else {
                     items.add(new ItemRequest(dimensionOrder, dimensionName, 1, dimensionName, dimensionScore, dimensionCriteria, true, null,
-                            dimension.path("scoring_bands").isArray() ? dimension.path("scoring_bands").toString() : null));
+                            dimension.path("scoring_bands").isArray() ? dimension.path("scoring_bands").toString() : null, null));
                 }
                 dimensionOrder++;
             }
@@ -294,10 +298,16 @@ public class RubricTemplateApiController {
         return filename.replaceAll("(?i)\\.(docx?|xlsx?)$", "").trim();
     }
 
-    public record TemplateRequest(String templateName, String description, Boolean enabled, List<ItemRequest> items) {
+    private String validTargetLanguage(String raw) {
+        String language = com.rainexis.backend.service.business.ScoringScopeService.normalizeLanguage(raw);
+        if (!language.isEmpty() && !"auto".equals(language) && !com.rainexis.backend.service.business.ScoringScopeService.LANGUAGES.contains(language)) throw BusinessException.badRequest("模板目标语言无效");
+        return "auto".equals(language) ? "" : language;
+    }
+
+    public record TemplateRequest(String templateName, String description, Boolean enabled, List<ItemRequest> items, String targetLanguage) {
     }
 
     public record ItemRequest(Integer dimensionOrder, String dimensionName, Integer pointOrder, String pointName,
-                              BigDecimal pointScore, String criteria, Boolean enabled, String scoringMethod, String scoreBandsJson) {
+                              BigDecimal pointScore, String criteria, Boolean enabled, String scoringMethod, String scoreBandsJson, String targetLanguage) {
     }
 }

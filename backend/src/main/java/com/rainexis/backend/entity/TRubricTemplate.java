@@ -13,6 +13,8 @@ import lombok.Setter;
 @Setter
 @TableName("t_rubric_template")
 public class TRubricTemplate implements Serializable {
+    @TableField("target_language")
+    private String targetLanguage;
     private static final long serialVersionUID = 1L;
 
     @TableId(value = "id", type = IdType.AUTO)

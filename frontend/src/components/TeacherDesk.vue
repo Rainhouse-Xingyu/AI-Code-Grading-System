@@ -1402,6 +1402,9 @@ const assignmentForm = reactive({
   courseName: "",
   description: "请上传 zip 格式代码包",
   language: "java",
+  targetLanguages: [],
+  excludedPaths: "",
+  starterPaths: "",
   classNames: normalizedClassNames([props.user.className, props.user.teachingClass]),
   endTime: "",
   latePolicy: "forbid",
@@ -1419,6 +1422,7 @@ const templateForm = reactive({
   id: null,
   templateName: "",
   description: "",
+  targetLanguage: "",
   enabled: true,
   items: [emptyRubricTemplateItem()]
 });
@@ -1902,7 +1906,7 @@ async function createAssignment(published) {
   if (published && !validateOwnClassRelease()) return;
   try {
     if (published) await confirmAssignmentPublish();
-    const created = await props.api.post("/api/v1/assignments", { ...assignmentForm, published, ownClassRelease: published ? ownClassReleasePayload() : null });
+    const created = await props.api.post("/api/v1/assignments", { ...assignmentForm, ...assignmentScopePayload(), published, ownClassRelease: published ? ownClassReleasePayload() : null });
     await refreshAssignments();
     selectedAssignment.value = created.id;
     editingAssignmentId.value = created.id;
@@ -1927,7 +1931,11 @@ function selectAssignment(row) {
     assignmentForm.teacherReleaseRequired = Boolean(row.teacherReleaseRequired);
     assignmentForm.courseName = row.courseName || "";
     assignmentForm.description = row.description || "";
-    assignmentForm.language = row.language || "java";
+    assignmentForm.language = row.language || "auto";
+    const scopeConfig = parseAssignmentScope(row.scoringScopeJson);
+    assignmentForm.targetLanguages = scopeConfig.target_languages || [];
+    assignmentForm.excludedPaths = (scopeConfig.exclude_paths || []).join("\n");
+    assignmentForm.starterPaths = (scopeConfig.starter_paths || []).join("\n");
     assignmentForm.classNames = assignmentClassNames(row);
     assignmentForm.endTime = row.endTime || "";
     assignmentForm.latePolicy = row.latePolicy || "forbid";
@@ -1956,7 +1964,7 @@ async function saveAssignment() {
   }
   try {
     const updated = await props.api.put(`/api/v1/assignments/${editingAssignmentId.value}`, {
-      ...assignmentForm,
+      ...assignmentForm, ...assignmentScopePayload(),
       published: false
     });
     assignments.value = assignments.value.map((item) => (item.id === updated.id ? updated : item));
@@ -2022,7 +2030,7 @@ async function publishAssignment() {
   try {
     await confirmAssignmentPublish();
     const updated = await props.api.put(`/api/v1/assignments/${editingAssignmentId.value}`, {
-      ...assignmentForm,
+      ...assignmentForm, ...assignmentScopePayload(),
       published: true,
       ownClassRelease: ownClassReleasePayload()
     });
@@ -2074,6 +2082,9 @@ function resetAssignmentForm() {
   assignmentForm.courseName = "";
   assignmentForm.description = "";
   assignmentForm.language = "java";
+  assignmentForm.targetLanguages = [];
+  assignmentForm.excludedPaths = "";
+  assignmentForm.starterPaths = "";
   assignmentForm.classNames = normalizedClassNames([props.user.className, props.user.teachingClass]);
   assignmentForm.endTime = "";
   assignmentForm.latePolicy = "forbid";
@@ -2124,6 +2135,15 @@ function parseSelectedRubricItemIds(value) {
   } catch {
     return [];
   }
+}
+
+function parseAssignmentScope(value) {
+  try { return typeof value === "string" ? JSON.parse(value) : value || {}; } catch { return {}; }
+}
+
+function assignmentScopePayload() {
+  const paths = value => Array.isArray(value) ? value : String(value || "").split("\n").map(line => line.trim()).filter(Boolean);
+  return { targetLanguages: assignmentForm.targetLanguages || [], excludedPaths: paths(assignmentForm.excludedPaths), starterPaths: paths(assignmentForm.starterPaths) };
 }
 
 function validateAssignmentTemplateSelection(requireTemplate = false) {
@@ -2211,6 +2231,7 @@ function emptyRubricTemplateItem(order = 1) {
     pointScore: 10,
     criteria: "",
     scoringMethod: "",
+    targetLanguage: "",
     scoreBands: [],
     enabled: true
   };
@@ -2224,6 +2245,7 @@ function resetRubricTemplateForm() {
   templateForm.id = null;
   templateForm.templateName = "";
   templateForm.description = "";
+  templateForm.targetLanguage = "";
   templateForm.enabled = true;
   templateForm.items = [emptyRubricTemplateItem()];
 }
@@ -2233,6 +2255,7 @@ function editRubricTemplate(row) {
   templateForm.id = row.id;
   templateForm.templateName = row.templateName || "";
   templateForm.description = row.description || "";
+  templateForm.targetLanguage = row.targetLanguage || "";
   templateForm.enabled = Boolean(row.enabled);
   templateForm.items = (row.items && row.items.length ? row.items : [emptyRubricTemplateItem()]).map((item, index) => ({
     dimensionOrder: item.dimensionOrder || index + 1,
@@ -2241,6 +2264,7 @@ function editRubricTemplate(row) {
     pointName: item.pointName || "",
     pointScore: Number(item.pointScore || 10),
     criteria: item.criteria || "",
+    targetLanguage: item.targetLanguage || "",
     scoringMethod: item.scoringMethod === "ai_rule_average" ? "ai_semantic" : (item.scoringMethod || ""),
     scoreBands: parseScoreBands(item.scoreBandsJson),
     enabled: item.enabled === undefined ? true : Boolean(item.enabled)
@@ -2269,6 +2293,7 @@ async function saveRubricTemplate() {
   const payload = {
     templateName: templateForm.templateName,
     description: templateForm.description,
+    targetLanguage: templateForm.targetLanguage,
     enabled: templateForm.enabled,
     items: templateForm.items.map((item, index) => ({
       ...item,

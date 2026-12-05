@@ -97,6 +97,11 @@
               <el-form-item label="说明">
                 <el-input v-model="templateForm.description" placeholder="说明模板的适用课程或评分重点" />
               </el-form-item>
+              <el-form-item label="模板目标语言">
+                <el-select v-model="templateForm.targetLanguage" placeholder="继承作业或自动识别" clearable>
+                  <el-option v-for="language in ['java', 'javascript', 'python', 'c', 'cpp']" :key="language" :label="languageLabel(language)" :value="language" />
+                </el-select>
+              </el-form-item>
             </el-form>
           </section>
 
@@ -128,6 +133,11 @@
                         />
                       </el-form-item>
                       <el-form-item label="评分点"><el-input v-model="row.pointName" /></el-form-item>
+                      <el-form-item label="评分点目标语言">
+                        <el-select v-model="row.targetLanguage" placeholder="继承模板或作业" clearable>
+                          <el-option v-for="language in ['java', 'javascript', 'python', 'c', 'cpp']" :key="language" :label="languageLabel(language)" :value="language" />
+                        </el-select>
+                      </el-form-item>
                       <el-form-item label="满分"><el-input-number v-model="row.pointScore" :min="0.1" :precision="2" controls-position="right" /></el-form-item>
                       <el-form-item label="评分方式">
                         <el-select v-model="row.scoringMethod" placeholder="自动识别">
@@ -166,6 +176,7 @@
 import { computed, reactive } from "vue";
 import MetricCard from "../MetricCard.vue";
 import { scoringMethodLabel } from "../../JS/rubric.js";
+import { languageLabel } from "../../JS/assignment.js";
 
 const rubricTemplateDownloadUrl = `${import.meta.env.BASE_URL}rubric-templates/评分模板.xlsx`;
 

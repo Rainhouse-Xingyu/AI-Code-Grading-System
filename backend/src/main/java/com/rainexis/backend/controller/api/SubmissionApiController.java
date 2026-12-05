@@ -2,6 +2,8 @@ package com.rainexis.backend.controller.api;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.rainexis.backend.common.ApiResponse;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.rainexis.backend.common.BusinessException;
 import com.rainexis.backend.entity.TAssignment;
 import com.rainexis.backend.entity.TAiTask;
@@ -60,6 +62,7 @@ public class SubmissionApiController {
     private final FileStorageService fileStorageService;
     private final SubmissionCleanupService submissionCleanupService;
     private final ZipStructureService zipStructureService;
+    private final ObjectMapper objectMapper;
 
     public SubmissionApiController(TSubmissionMapper submissionMapper,
                                    TAssignmentMapper assignmentMapper,
@@ -71,7 +74,7 @@ public class SubmissionApiController {
                                    AssignmentDownloadService assignmentDownloadService,
                                    FileStorageService fileStorageService,
                                    SubmissionCleanupService submissionCleanupService,
-                                   ZipStructureService zipStructureService) {
+                                   ZipStructureService zipStructureService, ObjectMapper objectMapper) {
         this.submissionMapper = submissionMapper;
         this.assignmentMapper = assignmentMapper;
         this.taskMapper = taskMapper;
@@ -83,6 +86,7 @@ public class SubmissionApiController {
         this.fileStorageService = fileStorageService;
         this.submissionCleanupService = submissionCleanupService;
         this.zipStructureService = zipStructureService;
+        this.objectMapper = objectMapper;
     }
 
     /** 学生上传代码ZIP文件 */
@@ -123,7 +127,10 @@ public class SubmissionApiController {
         submission.setStatus("uploaded");
         submissionMapper.insert(submission);
         try {
-            ZipStructureService.StructureResult result = zipStructureService.analyze(stored.path(), assignment.getLanguage());
+            ZipStructureService.StructureResult result = zipStructureService.analyze(stored.path(), assignment.getLanguage(),
+                    assignment.getNormalizedRubricJson() == null ? Map.of() : objectMapper.readValue(assignment.getNormalizedRubricJson(), new TypeReference<Map<String, Object>>() {}),
+                    assignment.getScoringScopeJson() == null ? Map.of() : objectMapper.readValue(assignment.getScoringScopeJson(), new TypeReference<Map<String, Object>>() {}),
+                    assignment.getTitle() + " " + assignment.getCourseName() + " " + assignment.getDescription());
             TProjectStructure structure = new TProjectStructure();
             structure.setSubmissionId(submission.getId());
             structure.setStructureJson(result.structureJson());
