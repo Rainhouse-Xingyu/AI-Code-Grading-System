@@ -117,4 +117,28 @@ public class TAiReport implements Serializable {
     /** 记录创建时间 */
     @TableField("created_at")
     private LocalDateTime createdAt;
+
+    /** M02: 评分轮次号（与历史版本一一对应） */
+    @TableField("round_no")
+    private Integer roundNo;
+
+    /** M02: 是否为当前有效评分报告（1=当前，0=历史留存） */
+    @TableField("is_current")
+    private Boolean current;
+
+    /** M02: 报告聚合状态（completed / partial / review_required / failed / manual） */
+    @TableField("report_status")
+    private String reportStatus;
+
+    /** M02: 评分范围 scope_id */
+    @TableField("scope_id")
+    private String scopeId;
+
+    /** M02: 评分标准快照 SHA-256 */
+    @TableField("rubric_hash")
+    private String rubricHash;
+
+    /** M02: 提交源码结构快照 SHA-256 */
+    @TableField("source_hash")
+    private String sourceHash;
 }

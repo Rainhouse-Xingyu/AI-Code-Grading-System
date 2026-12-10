@@ -20,6 +20,7 @@ public class RuntimeConfigService {
     private static final String AI_WORKER_CONCURRENCY = "AI_WORKER_CONCURRENCY";
     private static final int AI_WORKER_CONCURRENCY_MIN = 1;
     private static final int AI_WORKER_CONCURRENCY_MAX = 10;
+    private static final Set<String> VALID_OUTPUT_TOKEN_PARAMS = Set.of("max_tokens", "max_completion_tokens", "omit");
     private static final Set<String> ALLOWED_KEYS = Set.of(
             "DEEPSEEK_API_KEY",
             "DEEPSEEK_BASE_URL",
@@ -30,7 +31,14 @@ public class RuntimeConfigService {
             "AI_PROVIDER",
             "DEEPSEEK_TIMEOUT_SECONDS",
             "LOCAL_AI_TIMEOUT_SECONDS",
+            "AI_OUTPUT_TOKEN_PARAM",
             "AI_MAX_COMPLETION_TOKENS",
+            "AI_MAX_COMPLETION_TOKENS_LIMIT",
+            "LOCAL_AI_OUTPUT_TOKEN_PARAM",
+            "LOCAL_AI_MAX_COMPLETION_TOKENS",
+            "LOCAL_AI_MAX_COMPLETION_TOKENS_LIMIT",
+            "AI_MAX_TASK_REQUESTS",
+            "AI_MAX_TASK_DURATION_SECONDS",
             "DEEPSEEK_TOKEN_QUOTA",
             "AI_ENABLE_REMOTE",
             "AI_QUEUE_ENABLED",
@@ -119,6 +127,7 @@ public class RuntimeConfigService {
         validateUpdates(cleaned);
         Map<String, String> next = new LinkedHashMap<>(values);
         next.putAll(cleaned);
+        validateBudgetConsistency(next);
         writeEnvFile(next);
         values = next;
         return list();
@@ -127,6 +136,18 @@ public class RuntimeConfigService {
     public String get(String key, String fallback) {
         String value = values.get(key);
         return value == null || value.isBlank() ? fallback : value;
+    }
+
+    /**
+     * Explicit empty string in .env overrides container/default fallback
+     * (e.g., admin clearing LOCAL_AI_BASE_URL to disable backup model).
+     */
+    public String getAllowEmpty(String key, String fallback) {
+        if (values.containsKey(key)) {
+            String value = values.get(key);
+            return value == null ? "" : value.trim();
+        }
+        return fallback;
     }
 
     public int getInt(String key, int fallback) {
@@ -167,16 +188,80 @@ public class RuntimeConfigService {
 
     private void validateUpdates(Map<String, String> updates) {
         String workerConcurrency = updates.get(AI_WORKER_CONCURRENCY);
-        if (workerConcurrency == null || workerConcurrency.isBlank()) {
-            return;
-        }
-        try {
-            int value = Integer.parseInt(workerConcurrency);
-            if (value < AI_WORKER_CONCURRENCY_MIN || value > AI_WORKER_CONCURRENCY_MAX) {
+        if (workerConcurrency != null && !workerConcurrency.isBlank()) {
+            try {
+                int value = Integer.parseInt(workerConcurrency);
+                if (value < AI_WORKER_CONCURRENCY_MIN || value > AI_WORKER_CONCURRENCY_MAX) {
+                    throw BusinessException.badRequest("模型评分并发数必须是 1 到 10 之间的整数");
+                }
+            } catch (NumberFormatException ex) {
                 throw BusinessException.badRequest("模型评分并发数必须是 1 到 10 之间的整数");
             }
+        }
+        for (String paramKey : List.of("AI_OUTPUT_TOKEN_PARAM", "LOCAL_AI_OUTPUT_TOKEN_PARAM")) {
+            String paramVal = updates.get(paramKey);
+            if (paramVal != null && !paramVal.isBlank() && !VALID_OUTPUT_TOKEN_PARAMS.contains(paramVal.toLowerCase())) {
+                throw BusinessException.badRequest(paramKey + " 仅支持 max_tokens、max_completion_tokens 或 omit");
+            }
+        }
+        for (String tokenKey : List.of("AI_MAX_COMPLETION_TOKENS", "AI_MAX_COMPLETION_TOKENS_LIMIT", "LOCAL_AI_MAX_COMPLETION_TOKENS", "LOCAL_AI_MAX_COMPLETION_TOKENS_LIMIT")) {
+            String tokenVal = updates.get(tokenKey);
+            if (tokenVal != null && !tokenVal.isBlank()) {
+                try {
+                    int parsed = Integer.parseInt(tokenVal);
+                    if (parsed < 1 || parsed > 1_000_000) {
+                        throw BusinessException.badRequest(tokenKey + " 必须是 1 到 1000000 之间的整数");
+                    }
+                } catch (NumberFormatException ex) {
+                    throw BusinessException.badRequest(tokenKey + " 必须是 1 到 1000000 之间的整数");
+                }
+            }
+        }
+        String maxReq = updates.get("AI_MAX_TASK_REQUESTS");
+        if (maxReq != null && !maxReq.isBlank()) {
+            try {
+                int parsed = Integer.parseInt(maxReq);
+                if (parsed < 1 || parsed > 20) {
+                    throw BusinessException.badRequest("AI_MAX_TASK_REQUESTS 必须是 1 到 20 之间的整数");
+                }
+            } catch (NumberFormatException ex) {
+                throw BusinessException.badRequest("AI_MAX_TASK_REQUESTS 必须是 1 到 20 之间的整数");
+            }
+        }
+        String maxDur = updates.get("AI_MAX_TASK_DURATION_SECONDS");
+        if (maxDur != null && !maxDur.isBlank()) {
+            try {
+                int parsed = Integer.parseInt(maxDur);
+                if (parsed < 30 || parsed > 7200) {
+                    throw BusinessException.badRequest("AI_MAX_TASK_DURATION_SECONDS 必须是 30 到 7200 之间的整数");
+                }
+            } catch (NumberFormatException ex) {
+                throw BusinessException.badRequest("AI_MAX_TASK_DURATION_SECONDS 必须是 30 到 7200 之间的整数");
+            }
+        }
+    }
+
+    private void validateBudgetConsistency(Map<String, String> merged) {
+        Integer primaryInit = parseOptionalInt(merged.get("AI_MAX_COMPLETION_TOKENS"));
+        Integer primaryLimit = parseOptionalInt(merged.get("AI_MAX_COMPLETION_TOKENS_LIMIT"));
+        if (primaryInit != null && primaryLimit != null && primaryInit > primaryLimit) {
+            throw BusinessException.badRequest("主模型初始输出预算 AI_MAX_COMPLETION_TOKENS (" + primaryInit + ") 不能大于最大允许预算 AI_MAX_COMPLETION_TOKENS_LIMIT (" + primaryLimit + ")");
+        }
+        Integer localInit = parseOptionalInt(merged.get("LOCAL_AI_MAX_COMPLETION_TOKENS"));
+        Integer localLimit = parseOptionalInt(merged.get("LOCAL_AI_MAX_COMPLETION_TOKENS_LIMIT"));
+        if (localInit != null && localLimit != null && localInit > localLimit) {
+            throw BusinessException.badRequest("备用模型初始输出预算 LOCAL_AI_MAX_COMPLETION_TOKENS (" + localInit + ") 不能大于最大允许预算 LOCAL_AI_MAX_COMPLETION_TOKENS_LIMIT (" + localLimit + ")");
+        }
+    }
+
+    private Integer parseOptionalInt(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.parseInt(value.trim());
         } catch (NumberFormatException ex) {
-            throw BusinessException.badRequest("模型评分并发数必须是 1 到 10 之间的整数");
+            return null;
         }
     }
 

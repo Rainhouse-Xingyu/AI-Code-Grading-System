@@ -368,11 +368,13 @@
             </div>
             <div v-if="taskProgress" class="task-progress-grid module-summary-grid">
               <MetricCard label="全部任务" :value="taskProgress.total || 0" />
-              <MetricCard label="等待中" :value="taskProgress.statusCounts?.pending || 0" />
+              <MetricCard label="待派发/排队" :value="`${taskProgress.statusCounts?.pending || 0} / ${taskProgress.statusCounts?.queued || 0}`" />
               <MetricCard label="执行中" :value="`${taskProgress.statusCounts?.running || 0}/${taskProgress.maxConcurrentTasks || 0}`" />
-              <MetricCard label="已完成" :value="taskProgress.statusCounts?.success || 0" />
-              <MetricCard label="失败" :value="taskProgress.statusCounts?.failed || 0" />
-              <MetricCard label="已结束" :value="taskProgress.statusCounts?.cancelled || 0" />
+              <MetricCard label="等待补偿" :value="taskProgress.statusCounts?.callback_pending || 0" />
+              <MetricCard label="自动成功" :value="taskProgress.statusCounts?.success || 0" />
+              <MetricCard label="失败/死信" :value="`${taskProgress.statusCounts?.failed || 0} / ${taskProgress.openDeadLetterCount || 0}`" />
+              <MetricCard label="已取消" :value="taskProgress.statusCounts?.cancelled || 0" />
+              <MetricCard label="待人工评分" :value="taskProgress.pendingManualSubmissions || 0" />
             </div>
           </div>
 
@@ -381,8 +383,7 @@
               <div class="panel-toolbar">
                 <div class="panel-toolbar-main">
                   <strong>任务队列</strong>
-                  <span v-if="taskProgress?.latestBatchTotal">最近批次已完成 {{ latestBatchPercent }}%</span>
-                  <span v-else>选择任务可查看完整运行日志</span>
+                  <span>{{ latestBatchSummary.summaryText }}</span>
                 </div>
                 <div class="panel-toolbar-actions">
                   <el-tag v-if="scoringPolling" size="small" type="warning" effect="light">实时同步中</el-tag>
@@ -399,13 +400,13 @@
               </div>
               <div v-if="taskProgress?.latestBatchTotal" class="task-progress-band">
                 <div class="task-progress-labels">
-                  <span>最近批次进度</span>
-                  <strong>{{ latestBatchPercent }}%</strong>
+                  <span>最近批次自动评分完成率 / 成功率</span>
+                  <strong>完成 {{ latestBatchPercent }}% · 成功 {{ latestBatchSummary.successRate }}%</strong>
                 </div>
                 <el-progress
                   class="task-batch-progress"
                   :percentage="latestBatchPercent"
-                  :status="taskProgress.latestBatchCounts?.failed ? 'exception' : undefined"
+                  :status="latestBatchSummary.hasFailures ? 'exception' : (latestBatchSummary.allAutoSucceeded ? 'success' : undefined)"
                   :show-text="false"
                 />
               </div>
@@ -413,39 +414,48 @@
 
             <div class="table-shell task-table-shell">
               <el-table :data="tasks" height="300" empty-text="当前作业还没有 AI 评分任务">
-                <el-table-column prop="id" label="任务" width="76" />
-                <el-table-column prop="batchId" label="批次" min-width="150" show-overflow-tooltip />
-                <el-table-column label="对应学生作业" min-width="220" show-overflow-tooltip>
+                <el-table-column prop="id" label="任务" width="70" />
+                <el-table-column label="轮次" width="76">
+                  <template #default="{ row }">第 {{ row.roundNo || 1 }} 轮</template>
+                </el-table-column>
+                <el-table-column prop="batchId" label="批次" min-width="130" show-overflow-tooltip />
+                <el-table-column label="对应学生作业" min-width="200" show-overflow-tooltip>
                   <template #default="{ row }">
                     <el-tooltip :content="taskStudentDetail(row)" placement="top">
                       <span>{{ taskStudentText(row) }}</span>
                     </el-tooltip>
                   </template>
                 </el-table-column>
-                <el-table-column label="任务状态" width="104">
+                <el-table-column label="任务状态" width="96">
                   <template #default="{ row }">
-                    <el-tag :type="taskStatusType(row.status)" size="small">{{ taskStatusText(row.status) }}</el-tag>
+                    <el-tooltip v-if="row.errorMessage" :content="row.errorMessage" placement="top">
+                      <el-tag :type="taskStatusType(row.status)" size="small">{{ taskStatusText(row.status) }}</el-tag>
+                    </el-tooltip>
+                    <el-tag v-else :type="taskStatusType(row.status)" size="small">{{ taskStatusText(row.status) }}</el-tag>
                   </template>
                 </el-table-column>
-                <el-table-column label="评分方式" min-width="170">
+                <el-table-column label="评分阶段状态" min-width="230">
                   <template #default="{ row }">
                     <div class="task-method-tags">
                       <el-tag :type="subScoreStatusType(row.llmStatus)" size="small" effect="plain">
-                        模型 {{ subScoreStatusText(row.llmStatus) }}
+                        源码模型 {{ subScoreStatusText(row.llmStatus) }}
                       </el-tag>
-                      <el-tag :type="subScoreStatusType(row.keywordStatus)" size="small" effect="plain">
-                        规则 {{ subScoreStatusText(row.keywordStatus) }}
-                      </el-tag>
+                      <el-tooltip content="AST 与规则仅提供辅助证据校验，不单独计分" placement="top">
+                        <el-tag :type="subScoreStatusType(row.keywordStatus)" size="small" effect="plain">
+                          AST证据 {{ subScoreStatusText(row.keywordStatus) }}
+                        </el-tag>
+                      </el-tooltip>
                       <el-tag :type="subScoreStatusType(row.aiProcessStatus)" size="small" effect="plain">
                         AI过程 {{ subScoreStatusText(row.aiProcessStatus) }}
                       </el-tag>
                     </div>
                   </template>
                 </el-table-column>
-                <el-table-column label="操作" width="130" fixed="right">
+                <el-table-column label="操作" width="230" fixed="right">
                   <template #default="{ row }">
-                    <el-button link type="primary" @click="loadTaskLogs(row.id)">查看日志</el-button>
-                    <el-button v-if="row.status === 'failed'" link type="danger" @click="retryTask(row.id)">重试</el-button>
+                    <el-button link type="primary" @click="loadTaskLogs(row.id)">日志/阶段</el-button>
+                    <el-button v-if="row.status === 'failed'" link type="warning" @click="retryTask(row.id, 'failed_stages')">重试失败阶段</el-button>
+                    <el-button v-if="row.status === 'failed' || row.status === 'success'" link type="danger" @click="retryTask(row.id, 'full')">全量重评</el-button>
                   </template>
                 </el-table-column>
               </el-table>
@@ -479,6 +489,16 @@
                   <span>Token 统计</span>
                   <strong>{{ formatTokens(tokenStats.totalTokens) }} / {{ tokenStats.reportCount || 0 }} 份报告</strong>
                 </div>
+                <div class="token-breakdown-strip" style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 8px;font-size:12px;">
+                  <el-tag size="small" type="info" effect="plain">输入 {{ formatTokens(tokenStats.promptTokens || 0) }}</el-tag>
+                  <el-tag size="small" type="info" effect="plain">输出 {{ formatTokens(tokenStats.completionTokens || 0) }}</el-tag>
+                  <el-tag size="small" type="warning" effect="plain">推理 {{ formatTokens(tokenStats.reasoningTokens || 0) }}</el-tag>
+                  <el-tag size="small" type="success" effect="plain">非推理 {{ formatTokens(tokenStats.nonReasoningTokens || 0) }}</el-tag>
+                  <el-tag v-if="tokenStats.cacheReportedCalls > 0" size="small" type="primary" effect="plain">缓存命中 {{ formatTokens(tokenStats.cachedPromptTokens || 0) }}</el-tag>
+                  <el-tag v-if="tokenStats.avgTokensPerSuccessTask > 0" size="small" effect="plain">单任务均值 {{ formatTokens(tokenStats.avgTokensPerSuccessTask) }}</el-tag>
+                  <el-tag v-if="tokenStats.failedAndRecoveryTokens > 0" size="small" type="danger" effect="plain">失败/恢复 {{ formatTokens(tokenStats.failedAndRecoveryTokens) }}</el-tag>
+                  <el-tag v-if="tokenStats.unknownUsageCalls > 0" size="small" type="danger" effect="plain">未知用量 {{ tokenStats.unknownUsageCalls }} 次</el-tag>
+                </div>
                 <div class="token-stats-tables">
                   <div class="table-shell">
                     <el-table :data="tokenStats.byModel || []" size="small" max-height="180" empty-text="暂无模型统计">
@@ -506,11 +526,28 @@
               <template #header>
                 <div class="panel-toolbar">
                   <div class="panel-toolbar-main">
-                    <strong>运行日志</strong>
-                    <span>展示当前选中任务的执行详情</span>
+                    <strong>运行日志与阶段结果</strong>
+                    <span>展示当前选中任务的各阶段状态、失败原因与执行日志</span>
                   </div>
                 </div>
               </template>
+              <div v-if="taskStages.length" class="task-stages-summary" style="margin-bottom: 10px;">
+                <el-table :data="taskStages" size="small" border>
+                  <el-table-column label="阶段" width="104">
+                    <template #default="{ row }">{{ stageDisplayName(row.stage) }}</template>
+                  </el-table-column>
+                  <el-table-column label="状态" width="84">
+                    <template #default="{ row }">
+                      <el-tag :type="subScoreStatusType(row.status)" size="small">{{ subScoreStatusText(row.status) }}</el-tag>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="modelName" label="模型/引擎" min-width="120" show-overflow-tooltip />
+                  <el-table-column label="分值" width="70">
+                    <template #default="{ row }">{{ row.stage === 'ast_evidence' ? '不计分' : scoreText(row.score) }}</template>
+                  </el-table-column>
+                  <el-table-column prop="errorMessage" label="失败/复核原因" min-width="160" show-overflow-tooltip />
+                </el-table>
+              </div>
               <div v-if="taskLogs.length" class="log-box">
                 <p v-for="log in taskLogs" :key="log.id">
                   <strong>{{ log.level }}</strong>
@@ -711,22 +748,59 @@
                       {{ publishStatusText(selectedSubmissionRow?.publishStatus) }}
                     </el-tag>
                   </div>
-                  <p class="review-student-id">{{ selectedSubmissionRow?.studentUsername || "" }}</p>
+                  <p class="review-student-id">
+                    {{ selectedSubmissionRow?.studentUsername || "" }}
+                    <el-tag v-if="report" :type="reportStatusMeta(report).type" size="small" style="margin-left: 6px;">
+                      第 {{ report.roundNo || 1 }} 轮 · {{ reportStatusMeta(report).label }}
+                    </el-tag>
+                  </p>
+                  <el-alert
+                    v-if="viewingHistoryReport"
+                    type="info"
+                    :closable="false"
+                    show-icon
+                    style="margin-bottom: 10px;"
+                    :title="`正在查看第 ${report.roundNo || 1} 轮历史报告（只读留存），不可直接保存复核`"
+                  >
+                    <template #default>
+                      <el-button size="small" type="primary" link @click="returnToCurrentReport">返回当前报告</el-button>
+                    </template>
+                  </el-alert>
+                  <el-alert
+                    v-for="(warn, idx) in reportRisks"
+                    :key="idx"
+                    type="warning"
+                    :closable="false"
+                    show-icon
+                    style="margin-bottom: 8px;"
+                    :title="warn"
+                  />
                   <div class="review-score-summary">
-                    <MetricCard label="AI 总分" :value="report.totalScore" />
-                    <MetricCard label="当前最终分" :value="finalScore || '--'" />
+                    <MetricCard
+                      label="自动评分"
+                      :value="scoreBreakdown.autoCount ? `${scoreBreakdown.autoScore != null ? scoreBreakdown.autoScore.toFixed(2) : '--'} / ${scoreBreakdown.autoMaxScore}` : '无'"
+                    />
+                    <MetricCard
+                      v-if="scoreBreakdown.manualCount"
+                      :label="scoreBreakdown.allManualCompleted ? '人工评分（已完成）' : `人工评分（待评 ${scoreBreakdown.pendingManualCount} 项）`"
+                      :value="`${scoreBreakdown.manualScore != null ? scoreBreakdown.manualScore.toFixed(2) : '待评'} / ${scoreBreakdown.manualMaxScore}`"
+                    />
+                    <MetricCard
+                      label="最终成绩"
+                      :value="scoreBreakdown.finalScore != null ? scoreBreakdown.finalScore.toFixed(2) : (scoreBreakdown.manualCount ? '待人工评分' : (finalScore || '--'))"
+                    />
                   </div>
                   <el-form label-position="top" class="review-final-form">
-                    <el-form-item label="最终分">
-                      <el-input v-model="finalScore" />
+                    <el-form-item label="最终分（由后端根据各分项重算）">
+                      <el-input v-model="finalScore" :disabled="viewingHistoryReport || dimensionScores.length > 0" placeholder="完成全部人工评分后自动汇总" />
                     </el-form-item>
                     <el-form-item label="教师评语">
-                      <el-input v-model="reviewComment" type="textarea" :rows="6" placeholder="填写面向学生的复核意见" />
+                      <el-input v-model="reviewComment" type="textarea" :rows="6" :disabled="viewingHistoryReport" placeholder="填写面向学生的复核意见" />
                     </el-form-item>
                   </el-form>
                   <div class="review-primary-actions">
-                    <el-button @click="saveReview">保存复核</el-button>
-                    <el-button type="primary" @click="publishGrades()">{{ publishButtonText }}</el-button>
+                    <el-button :disabled="viewingHistoryReport" @click="saveReview">保存复核</el-button>
+                    <el-button type="primary" :disabled="viewingHistoryReport" @click="publishGrades()">{{ publishButtonText }}</el-button>
                   </div>
                   <div class="review-destructive-action destructive-zone">
                     <span>已发布成绩需要修正时，可先撤回再编辑。</span>
@@ -755,30 +829,93 @@
                     </div>
                   </section>
 
+                  <section v-if="referenceMaterials && (referenceMaterials.aiInteraction || (referenceMaterials.manualDimensions && referenceMaterials.manualDimensions.length))" class="review-reference-panel review-content-panel">
+                    <div class="section-heading">
+                      <div>
+                        <span class="module-kicker">MANUAL REFERENCE</span>
+                        <h3>AI 交互记录参考材料（仅作教师人工评分参考）</h3>
+                      </div>
+                      <el-button v-if="selectedSubmission" size="small" plain @click="downloadSubmission(selectedSubmission)">下载学生原始提交包</el-button>
+                    </div>
+                    <el-alert
+                      v-if="referenceMaterials.aiInteraction"
+                      :type="aiInteractionAlertType(referenceMaterials.aiInteraction.status)"
+                      :title="referenceMaterials.aiInteraction.notice || '暂无 AI 交互记录说明'"
+                      :closable="false"
+                      show-icon
+                      style="margin-bottom: 10px;"
+                    />
+                    <el-collapse v-if="referenceMaterials.aiInteraction?.files?.length">
+                      <el-collapse-item
+                        v-for="(file, fIdx) in referenceMaterials.aiInteraction.files"
+                        :key="file.path || fIdx"
+                        :title="`${file.path || 'AI交互记录'} · ${file.valid_json ? `可解析（约 ${file.message_count || 0} 条消息）` : '无法解析'}`"
+                      >
+                        <div v-if="file.conversation_preview && file.conversation_preview.length" class="ai-interaction-preview">
+                          <div v-for="(msg, mIdx) in file.conversation_preview" :key="mIdx" style="margin-bottom: 6px; font-size: 13px;">
+                            <el-tag size="small" :type="msg.role === 'user' ? 'primary' : 'info'" style="margin-right: 6px;">{{ msg.role || 'message' }}</el-tag>
+                            <span style="white-space: pre-wrap;">{{ msg.content }}</span>
+                          </div>
+                        </div>
+                        <p v-else style="color: #909399; font-size: 13px;">该文件暂无可预览的对话内容，请下载原始代码包核查。</p>
+                      </el-collapse-item>
+                    </el-collapse>
+                  </section>
+
                   <section class="review-score-panel review-content-panel">
                     <div class="section-heading">
                       <div>
                         <span class="module-kicker">RUBRIC</span>
                         <h3>分项得分与评语</h3>
                       </div>
-                      <strong>合计 {{ dimensionTotal.toFixed(2) }} 分</strong>
+                      <strong>
+                        自动 {{ scoreBreakdown.autoScore != null ? scoreBreakdown.autoScore.toFixed(2) : '--' }}/{{ scoreBreakdown.autoMaxScore }}
+                        <template v-if="scoreBreakdown.manualCount">
+                          · 人工 {{ scoreBreakdown.manualScore != null ? scoreBreakdown.manualScore.toFixed(2) : '待评' }}/{{ scoreBreakdown.manualMaxScore }}
+                        </template>
+                        · 最终 {{ scoreBreakdown.finalScore != null ? scoreBreakdown.finalScore.toFixed(2) : '待人工评分' }}
+                      </strong>
                     </div>
                     <div class="table-shell score-table-shell">
                       <el-table :data="dimensionScores" class="dimension-table" size="small" border empty-text="报告中没有分项得分">
                         <el-table-column label="评分方式" width="130"><template #default="{ row }">{{ scoringMethodLabel(row.scoring_method) }}</template></el-table-column>
-                        <el-table-column label="评分维度" min-width="160">
+                        <el-table-column label="评分维度" min-width="220">
                           <template #default="{ row }">
-                            <span>{{ row.name }}</span>
-                            <el-tag v-if="row.manual_review_required && row.manual_review_status !== 'completed'" size="small" type="warning" effect="plain" class="ml-2">待人工</el-tag>
+                            <div>
+                              <strong>{{ row.name }}</strong>
+                              <el-tag
+                                v-if="(row.manual_review_required || row.scoring_method === 'manual') && (row.score === null || row.score === undefined || row.score === '')"
+                                size="small"
+                                type="warning"
+                                effect="plain"
+                                class="ml-2"
+                              >待人工评分</el-tag>
+                              <el-tag
+                                v-else-if="row.manual_review_required || row.scoring_method === 'manual'"
+                                size="small"
+                                type="success"
+                                effect="plain"
+                                class="ml-2"
+                              >已填人工分</el-tag>
+                            </div>
+                            <div v-if="(row.manual_review_required || row.scoring_method === 'manual') && row.criteria" style="font-size: 12px; color: #606266; margin-top: 4px; white-space: pre-wrap;">
+                              评分标准：{{ row.criteria }}
+                            </div>
+                            <div v-if="(row.manual_review_required || row.scoring_method === 'manual') && Array.isArray(row.scoring_bands) && row.scoring_bands.length" style="font-size: 12px; color: #909399; margin-top: 2px;">
+                              评分档位：{{ row.scoring_bands.map(b => `${b.label || b.level || ''}(${b.min ?? ''}-${b.max ?? ''}): ${b.criteria || b.description || ''}`).join('；') }}
+                            </div>
                           </template>
                         </el-table-column>
-                        <el-table-column label="得分" width="130">
+                        <el-table-column label="得分" width="140">
                           <template #default="{ row }">
                             <el-input-number
                               v-model="row.score"
                               :min="0"
                               :max="Number(row.max_score || row.maxScore || 100)"
                               :precision="2"
+                              :value-on-clear="null"
+                              :disabled="viewingHistoryReport"
+                              placeholder="请输入分数"
                               controls-position="right"
                               size="small"
                             />
@@ -933,6 +1070,20 @@
         <strong>即将发起 {{ scoringSelection.length }} 份并行评分任务</strong>
         <span>系统按评分标准进行代码语义评分，结合语言与 AST 规则证据校验；不按关键词命中率计分。明确的语法要求计入对应评分项，证据不另行计分。</span>
       </div>
+      <el-alert
+        v-if="scoringSelectionHasPublished"
+        type="warning"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 10px;"
+        title="所选提交包含已发布成绩：重新评分将新建轮次并保留历史报告，绝不会自动修改学生已发布的正式成绩。"
+      />
+      <div style="margin-bottom: 12px;">
+        <el-radio-group v-model="scoringRetryMode" size="small">
+          <el-radio-button value="failed_stages">仅重试失败阶段（默认，复用成功阶段省 Token）</el-radio-button>
+          <el-radio-button value="full">强制全量重评（新建轮次，保留历史报告）</el-radio-button>
+        </el-radio-group>
+      </div>
       <div class="table-shell dialog-table-shell">
         <el-table :data="scoringSelection" height="300" empty-text="尚未选择待评分提交">
           <el-table-column prop="studentUsername" label="学号" width="120" />
@@ -1057,22 +1208,39 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="reportHistoryVisible" class="teacher-workflow-dialog history-dialog" title="AI 报告历史" width="820px">
+    <el-dialog v-model="reportHistoryVisible" class="teacher-workflow-dialog history-dialog" title="AI 报告历史" width="940px">
       <div class="dialog-intro">
-        <strong>历次模型评分记录</strong>
-        <span>选择一份历史报告可载入当前复核工作区。</span>
+        <strong>历次模型评分记录（历史报告只读留存，不因重评被删除）</strong>
+        <span>可查看任意历史轮次或使用“模型评分对比”比较不同模型分项得分。</span>
       </div>
       <div class="table-shell dialog-table-shell">
       <el-table :data="reportHistory" size="small" border empty-text="当前提交没有历史 AI 报告">
-        <el-table-column prop="id" label="报告" width="72" />
-        <el-table-column prop="taskId" label="任务" width="72" />
-        <el-table-column prop="modelName" label="模型" min-width="150" />
-        <el-table-column prop="totalScore" label="总分" width="90" />
-        <el-table-column prop="tokenUsage" label="Token" width="90" />
-        <el-table-column prop="createdAt" label="时间" min-width="160" />
-        <el-table-column label="操作" width="90">
+        <el-table-column label="轮次" width="76">
+          <template #default="{ row }">第 {{ row.roundNo || 1 }} 轮</template>
+        </el-table-column>
+        <el-table-column label="版本" width="88">
           <template #default="{ row }">
-            <el-button link type="primary" @click="useHistoryReport(row)">查看</el-button>
+            <el-tag :type="isHistoryReportReadOnly(row, selectedSubmissionRow?.currentReportId) ? 'info' : 'success'" size="small">
+              {{ isHistoryReportReadOnly(row, selectedSubmissionRow?.currentReportId) ? "历史只读" : "当前报告" }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="报告状态" width="96">
+          <template #default="{ row }">
+            <el-tag :type="reportStatusMeta(row).type" size="small" effect="plain">{{ reportStatusMeta(row).label }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="modelName" label="模型" min-width="140" show-overflow-tooltip />
+        <el-table-column label="总分" width="84">
+          <template #default="{ row }">{{ scoreText(row.totalScore) }}</template>
+        </el-table-column>
+        <el-table-column prop="tokenUsage" label="Token" width="84" />
+        <el-table-column prop="createdAt" label="时间" min-width="150" />
+        <el-table-column label="操作" width="96">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="useHistoryReport(row)">
+              {{ isHistoryReportReadOnly(row, selectedSubmissionRow?.currentReportId) ? "只读查看" : "查看当前" }}
+            </el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -1225,7 +1393,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import { ElMessage, ElMessageBox } from "element-plus";
 import { messageOf } from "../JS/api.js";
 import { assignmentClassNames, assignmentOptionLabel, availableAssignmentId, normalizedClassNames, languageLabel } from "../JS/assignment.js";
-import { sumScores } from "../JS/score.js";
+import { computeBatchProgressSummary, computeScoreBreakdown, isHistoryReportReadOnly, isTaskActiveStatus, reportRiskWarnings, reportStatusMeta, stageStatusMeta, sumScores, taskStatusMeta, validateManualDimensionRows } from "../JS/score.js";
 import { renderMarkdown } from "../JS/markdown.js";
 import "../CSS/teacher-workflow-pages.css";
 import MetricCard from "./MetricCard.vue";
@@ -1287,6 +1455,11 @@ const manualScoringSubmitting = ref(false);
 const manualScoreRows = ref([]);
 const manualIssueRows = ref([]);
 const jointReviewEnabled = ref(false);
+const scoringRetryMode = ref("failed_stages");
+const taskStages = ref([]);
+const scoringSelectionHasPublished = computed(() =>
+  scoringSelection.value.some((row) => row.publishStatus === 1 || row.status === "published")
+);
 const scoringWatchIds = ref([]);
 const scoringPolling = ref(false);
 const cancellingScoring = ref(false);
@@ -1358,6 +1531,7 @@ const assignmentDetailRubric = computed(() => {
 const selectedSubmission = ref(null);
 const assignmentStats = ref(null);
 const report = ref(null);
+const referenceMaterials = ref(null);
 const rubric = ref(null);
 const rubricPreviewVisible = ref(false);
 const reportHistoryVisible = ref(false);
@@ -1391,6 +1565,8 @@ const submissionStatusOptions = [
   { label: "已解析", value: "parsed" },
   { label: "解析失败", value: "parse_failed" },
   { label: "评分中", value: "scoring" },
+  { label: "部分完成", value: "partial_scored" },
+  { label: "待人工评分", value: "pending_manual" },
   { label: "已评分", value: "scored" },
   { label: "评分失败", value: "failed" },
   { label: "已复核", value: "reviewed" },
@@ -1430,6 +1606,7 @@ const reportHtml = computed(() => renderMarkdown(reportMarkdown.value || report.
 const issueRows = computed(() => parseIssueRows(report.value?.suggestion));
 const rubricPreviewJson = computed(() => formatJson(rubric.value?.rubricJson || rubric.value?.parsedJson || rubric.value));
 const dimensionTotal = computed(() => sumScores(dimensionScores.value));
+const scoreBreakdown = computed(() => computeScoreBreakdown(dimensionScores.value));
 const manualScoreTotal = computed(() => sumScores(manualScoreRows.value));
 const isAdmin = computed(() => props.user.role === "admin");
 const selectedSemester = computed(() => semesters.value.find((item) => item.id === selectedSemesterId.value) || null);
@@ -1478,16 +1655,20 @@ const compareRightIssues = computed(() => parseIssueRows(compareRightReport.valu
 const compareLeftMarkdown = computed(() => renderMarkdown(compareLeftReport.value?.reportMarkdown || ""));
 const compareRightMarkdown = computed(() => renderMarkdown(compareRightReport.value?.reportMarkdown || ""));
 const reviewSubmissionRows = computed(() =>
-  submissions.value.filter((item) => item.currentReportId || ["scored", "reviewed", "published"].includes(item.status))
+  submissions.value.filter((item) => item.currentReportId || ["scored", "pending_manual", "partial_scored", "failed", "reviewed", "published"].includes(item.status))
 );
 const selectedSubmissionRow = computed(() =>
   submissions.value.find((item) => item.id === selectedSubmission.value) || null
 );
+const viewingHistoryReport = computed(() =>
+  isHistoryReportReadOnly(report.value, selectedSubmissionRow.value?.currentReportId)
+);
+const reportRisks = computed(() => reportRiskWarnings(report.value, dimensionScores.value));
 const submissionOverview = computed(() => {
   const rows = submissions.value;
   return {
     total: rows.length,
-    scored: rows.filter((item) => ["scored", "reviewed", "published"].includes(item.status)).length,
+    scored: rows.filter((item) => ["scored", "pending_manual", "reviewed", "published"].includes(item.status)).length,
     running: rows.filter((item) => item.status === "scoring").length,
     pending: rows.filter((item) => ["uploaded", "parsed", "parse_failed", "failed"].includes(item.status)).length
   };
@@ -1504,19 +1685,14 @@ const submissionEmptyText = computed(() => {
 const selectedRubricTemplate = computed(() =>
   rubricTemplates.value.find((item) => item.id === assignmentForm.rubricTemplateId) || null
 );
-const latestBatchPercent = computed(() => {
-  const total = Number(taskProgress.value?.latestBatchTotal || 0);
-  if (!total) return 0;
-  const counts = taskProgress.value?.latestBatchCounts || {};
-  const done = Number(counts.success || 0) + Number(counts.failed || 0) + Number(counts.cancelled || 0);
-  return Math.min(100, Math.round((done / total) * 100));
-});
+const latestBatchSummary = computed(() => computeBatchProgressSummary(taskProgress.value));
+const latestBatchPercent = computed(() => latestBatchSummary.value.completionRate);
 const canCancelCurrentScoring = computed(() =>
-  tasks.value.some((task) => ["pending", "running"].includes(task.status))
+  tasks.value.some((task) => isTaskActiveStatus(task.status))
 );
-watch(dimensionTotal, (value) => {
+watch(scoreBreakdown, (breakdown) => {
   if (dimensionScores.value.length) {
-    finalScore.value = value.toFixed(2);
+    finalScore.value = breakdown.finalScore != null ? breakdown.finalScore.toFixed(2) : "";
   }
 });
 
@@ -1675,7 +1851,7 @@ async function refreshEditingAssignmentStats(assignmentId = editingAssignmentId.
 function watchRunningTasks(nextTasks, assignmentId = selectedAssignment.value) {
   if (!sameEntityId(selectedAssignment.value, assignmentId)) return;
   const activeIds = nextTasks
-    .filter((task) => ["pending", "running"].includes(task.status))
+    .filter((task) => isTaskActiveStatus(task.status))
     .map((task) => task.id)
     .filter(Boolean);
   if (!activeIds.length || scoringPolling.value) return;
@@ -2609,11 +2785,8 @@ async function startScoring() {
     ElMessage.warning("请先勾选待评分提交");
     return;
   }
-  const publishedRows = scoringSelection.value.filter((row) => row.publishStatus === 1 || row.status === "published");
-  if (publishedRows.length) {
-    ElMessage.warning("已发布成绩不能重新评分，请先撤回成绩");
-    return;
-  }
+  const hasPartialOrFailed = scoringSelection.value.some((row) => ["partial_scored", "failed"].includes(row.status));
+  scoringRetryMode.value = hasPartialOrFailed && !scoringSelectionHasPublished.value ? "failed_stages" : "full";
   scoringPreviewVisible.value = true;
 }
 
@@ -2706,7 +2879,8 @@ async function confirmScoring() {
     const createdTasks = await props.api.post("/api/v1/ai-tasks/batch-score", {
       assignmentId: selectedAssignment.value,
       submissionIds: scoringSelection.value.map((item) => item.id),
-      jointReview: jointReviewEnabled.value
+      jointReview: jointReviewEnabled.value,
+      retryMode: scoringRetryMode.value
     });
     scoringPreviewVisible.value = false;
     scoringWatchIds.value = createdTasks.map((task) => task.id).filter(Boolean);
@@ -2856,13 +3030,26 @@ async function cancelCurrentScoring() {
   }
 }
 
-async function retryTask(taskId) {
+async function retryTask(taskId, mode = "failed_stages") {
   try {
-    await props.api.post(`/api/v1/ai-tasks/${taskId}/retry`, {});
+    if (mode === "full") {
+      await ElMessageBox.confirm(
+        "确认发起强制全量重评？将创建新的评分轮次并保留历史报告，不会自动修改已发布成绩。",
+        "强制全量重评",
+        { type: "warning", confirmButtonText: "确认全量重评", cancelButtonText: "取消" }
+      );
+    }
+    const retried = await props.api.post(`/api/v1/ai-tasks/${taskId}/retry`, { mode });
+    if (retried?.id) {
+      scoringWatchIds.value = Array.from(new Set([...scoringWatchIds.value, retried.id]));
+      startScoringPolling();
+    }
     await refreshSubmissions();
-    ElMessage.success("失败任务已重试");
+    ElMessage.success(mode === "full" ? "已发起新一轮全量重评" : "已发起仅重试失败阶段");
   } catch (error) {
-    ElMessage.error(messageOf(error));
+    if (error !== "cancel") {
+      ElMessage.error(messageOf(error));
+    }
   }
 }
 
@@ -2890,25 +3077,68 @@ async function returnSubmission(row) {
 
 async function loadTaskLogs(taskId) {
   try {
-    taskLogs.value = await props.api.get(`/api/v1/ai-tasks/${taskId}/logs`);
+    const [logs, stages] = await Promise.all([
+      props.api.get(`/api/v1/ai-tasks/${taskId}/logs`),
+      props.api.get(`/api/v1/ai-tasks/${taskId}/stages`).catch(() => [])
+    ]);
+    taskLogs.value = logs;
+    taskStages.value = Array.isArray(stages) ? stages : [];
   } catch (error) {
     ElMessage.error(messageOf(error));
   }
+}
+
+function stageDisplayName(stage) {
+  if (stage === "ast_evidence") return "AST 证据校验";
+  if (stage === "source_llm") return "源码大模型";
+  if (stage === "ai_process") return "AI 过程性应用";
+  return stage || "未知阶段";
 }
 
 async function loadReport(submissionId = selectedSubmission.value) {
   if (!submissionId) return;
   selectedSubmission.value = submissionId;
   try {
-    report.value = await props.api.get(`/api/v1/ai-reports/${submissionId}`);
-    dimensionScores.value = parseDimensionScores(report.value.scoreDetailJson || report.value.scoreJson);
-    finalScore.value = String(report.value.totalScore ?? "");
+    const [loadedReport, loadedRef] = await Promise.all([
+      props.api.get(`/api/v1/ai-reports/${submissionId}`),
+      props.api.get(`/api/v1/ai-reports/${submissionId}/reference-materials`).catch(() => null)
+    ]);
+    report.value = loadedReport;
+    referenceMaterials.value = loadedRef;
+    dimensionScores.value = enrichManualCriteria(
+      parseDimensionScores(report.value.scoreDetailJson || report.value.scoreJson),
+      loadedRef
+    );
+    finalScore.value = report.value.totalScore != null ? String(report.value.totalScore) : "";
     reviewComment.value = "已复核 AI 初评。";
     reportMarkdown.value = report.value.reportMarkdown || "";
     await loadExistingReview();
   } catch (error) {
     ElMessage.error(messageOf(error));
   }
+}
+
+function enrichManualCriteria(rows, refMaterials) {
+  const metaList = Array.isArray(refMaterials?.manualDimensions) ? refMaterials.manualDimensions : [];
+  if (!metaList.length) return rows;
+  const byName = new Map(metaList.map((m) => [String(m.name || "").trim(), m]));
+  return rows.map((row) => {
+    const meta = byName.get(String(row.name || "").trim());
+    if (!meta) return row;
+    return {
+      ...row,
+      criteria: row.criteria || meta.criteria || "",
+      scoring_bands: Array.isArray(row.scoring_bands) && row.scoring_bands.length ? row.scoring_bands : (meta.scoring_bands || []),
+      manual_review_reason: row.manual_review_reason || meta.manual_review_reason || "",
+      is_ai_process: row.is_ai_process ?? Boolean(meta.is_ai_process)
+    };
+  });
+}
+
+function aiInteractionAlertType(status) {
+  if (status === "valid") return "success";
+  if (status === "corrupted") return "error";
+  return "warning";
 }
 
 async function loadReportHistory() {
@@ -2946,12 +3176,17 @@ async function openReportCompare() {
 function useHistoryReport(row) {
   report.value = row;
   dimensionScores.value = parseDimensionScores(row.scoreDetailJson || row.scoreJson);
-  finalScore.value = dimensionScores.value.length
-    ? dimensionTotal.value.toFixed(2)
-    : String(row.totalScore ?? "");
+  finalScore.value = row.totalScore != null
+    ? String(row.totalScore)
+    : (dimensionScores.value.length ? dimensionTotal.value.toFixed(2) : "");
   reportCommentFromHistory();
   reportMarkdown.value = row.reportMarkdown || "";
   reportHistoryVisible.value = false;
+}
+
+async function returnToCurrentReport() {
+  if (!selectedSubmission.value) return;
+  await loadReport(selectedSubmission.value);
 }
 
 async function loadReviewHistory() {
@@ -3038,15 +3273,32 @@ async function submitBatchReview() {
 
 async function saveReview() {
   if (!selectedSubmission.value || !report.value) return;
+  if (viewingHistoryReport.value) {
+    ElMessage.warning("历史报告仅供只读查看，请先返回当前报告后再保存复核");
+    return;
+  }
+  const rows = dimensionScores.value.length ? dimensionScores.value : parseDimensionScores(report.value.scoreJson);
+  if (rows.length) {
+    const validation = validateManualDimensionRows(rows);
+    if (!validation.valid) {
+      ElMessage.warning(validation.errors[0]);
+      return;
+    }
+  }
+  const computedFinal = rows.length ? scoreBreakdown.value.finalScore : (finalScore.value || report.value.totalScore);
   try {
     await props.api.put(`/api/v1/teacher-reviews/${selectedSubmission.value}`, {
-      finalScore: Number(dimensionScores.value.length ? dimensionTotal.value : (finalScore.value || report.value.totalScore)),
+      finalScore: computedFinal == null || computedFinal === "" ? null : Number(computedFinal),
       finalComment: reviewComment.value,
-      modifiedJson: JSON.stringify((dimensionScores.value.length ? dimensionScores.value : parseDimensionScores(report.value.scoreJson))
-        .map(row => row.manual_review_required ? { ...row, manual_review_status: "completed" } : row)),
+      modifiedJson: JSON.stringify(rows.map((row) => (
+        (row.manual_review_required || row.scoring_method === "manual")
+          ? { ...row, manual_review_required: true, scoring_method: "manual", manual_review_status: "completed" }
+          : row
+      ))),
       modifiedMarkdown: reportMarkdown.value || report.value.reportMarkdown || ""
     });
     await refreshSubmissions();
+    await loadReport(selectedSubmission.value);
     ElMessage.success("教师复核已保存");
   } catch (error) {
     ElMessage.error(messageOf(error));
@@ -3058,15 +3310,27 @@ function parseDimensionScores(value) {
   try {
     const parsed = typeof value === "string" ? JSON.parse(value) : value;
     if (!Array.isArray(parsed)) return [];
-    return parsed.map((item) => ({
-      name: item.name || item.dimension || "评分维度",
-      score: Number(item.score || 0),
-      max_score: Number(item.max_score ?? item.maxScore ?? item.weight ?? 100),
-      comment: item.comment || item.feedback || "",
-      manual_review_required: Boolean(item.manual_review_required),
-      manual_review_status: item.manual_review_status || "",
-      scoring_method: item.scoring_method || (item.manual_review_required ? "manual" : "")
-    }));
+    return parsed.map((item) => {
+      const isManual = Boolean(item.manual_review_required || item.scoring_method === "manual");
+      const rawScore = item.score;
+      const parsedScore = (rawScore === null || rawScore === undefined || rawScore === "")
+        ? null
+        : Number(rawScore);
+      return {
+        name: item.name || item.dimension || "评分维度",
+        score: isManual ? parsedScore : (parsedScore ?? 0),
+        max_score: Number(item.max_score ?? item.maxScore ?? item.weight ?? 100),
+        comment: item.comment || item.feedback || "",
+        manual_review_required: isManual,
+        manual_review_status: item.manual_review_status || (isManual ? (parsedScore != null ? "completed" : "pending") : ""),
+        scoring_method: item.scoring_method || (isManual ? "manual" : ""),
+        criteria: item.criteria || "",
+        scoring_bands: Array.isArray(item.scoring_bands) ? item.scoring_bands : [],
+        manual_review_reason: item.manual_review_reason || "",
+        is_ai_process: Boolean(item.is_ai_process),
+        evidence_review_required: Boolean(item.evidence_review_required)
+      };
+    });
   } catch {
     return [];
   }
@@ -3109,7 +3373,7 @@ function buildCompareDimensionRows(leftReport, rightReport) {
 }
 
 function reportOptionLabel(item) {
-  return `#${item.id} · ${item.modelName || "unknown"} · ${scoreText(item.totalScore)}分`;
+  return `第${item.roundNo || 1}轮 · #${item.id} · ${item.modelName || "unknown"} · ${scoreText(item.totalScore)}分`;
 }
 
 function scoreText(value) {
@@ -3245,13 +3509,14 @@ function publishStatusText(status) {
 function submissionStatusText(status) {
   if (status === "published") return "已发布";
   if (status === "reviewed") return "已复核";
-  if (status === "scored") return "已评分";
-  if (status === "partial_scored") return "部分评分";
-  if (status === "scoring") return "评分中";
-  if (status === "parsed") return "已解析";
+  if (status === "scored") return "已完成评分";
+  if (status === "pending_manual") return "待人工评分";
+  if (status === "partial_scored") return "部分完成";
+  if (status === "scoring") return "评分执行中";
+  if (status === "parsed") return "等待评分";
   if (status === "uploaded") return "已上传";
   if (status === "parse_failed") return "解析失败";
-  if (status === "failed") return "失败";
+  if (status === "failed") return "评分失败";
   return status || "未知";
 }
 
@@ -3259,6 +3524,7 @@ function submissionStatusType(status) {
   if (status === "published") return "success";
   if (status === "reviewed") return "primary";
   if (status === "scored") return "warning";
+  if (status === "pending_manual") return "warning";
   if (status === "partial_scored") return "warning";
   if (status === "failed") return "danger";
   if (status === "parse_failed") return "danger";
@@ -3266,26 +3532,15 @@ function submissionStatusType(status) {
 }
 
 function taskStatusText(status) {
-  if (status === "pending") return "等待中";
-  if (status === "running") return "执行中";
-  if (status === "success") return "成功";
-  if (status === "failed") return "失败";
-  if (status === "cancelled") return "已结束";
-  return status || "未知";
+  return taskStatusMeta(status).label;
 }
 
 function subScoreStatusText(status) {
-  if (status === "success") return "成功";
-  if (status === "failed") return "失败";
-  if (status === "pending") return "等待";
-  return status || "未开始";
+  return stageStatusMeta(status).label;
 }
 
 function subScoreStatusType(status) {
-  if (status === "success") return "success";
-  if (status === "failed") return "danger";
-  if (status === "pending") return "warning";
-  return "info";
+  return stageStatusMeta(status).type;
 }
 
 function taskStudentText(task) {
@@ -3299,11 +3554,7 @@ function taskStudentDetail(task) {
 }
 
 function taskStatusType(status) {
-  if (status === "success") return "success";
-  if (status === "running") return "warning";
-  if (status === "failed") return "danger";
-  if (status === "cancelled") return "info";
-  return "info";
+  return taskStatusMeta(status).type;
 }
 
 function formatTokens(value) {

@@ -1,6 +1,7 @@
 package com.rainexis.backend.service.business;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.rainexis.backend.entity.TAiTask;
 import com.rainexis.backend.entity.TSubmission;
 import com.rainexis.backend.mapper.TAiTaskMapper;
@@ -15,6 +16,12 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+/**
+ * M03 升级后的后台任务派发与恢复调度器：
+ * - 队列模式：施加 maxQueuedTasks 背压上限，仅以原子 dispatch_status='dispatching' 领取并推入 Redis Stream（不误标 running）；
+ * - 同步模式：以 maxConcurrentTasks 限制并发执行线程；
+ * - 超时恢复：委托 AiScoringService.recoverStaleTasks() 分类处理派发中断、租约失效、回调补偿超时，绝不误回收排队中或健康心跳中的任务。
+ */
 @Service
 public class AiTaskDispatcherService {
     private final TAiTaskMapper taskMapper;
@@ -49,26 +56,42 @@ public class AiTaskDispatcherService {
         if (!dispatcherEnabled()) {
             return;
         }
-        recoverStaleRunningTasks();
-        int slots = maxConcurrentTasks() - activeTasks.get();
-        if (slots <= 0) {
+        aiScoringService.recoverStaleTasks();
+        int threadSlots = maxConcurrentTasks() - activeTasks.get();
+        if (threadSlots <= 0) {
             return;
         }
+        int slots = threadSlots;
+        boolean queueMode = aiScoringService.isQueueEnabled();
+        if (queueMode) {
+            Long inFlight = taskMapper.selectCount(new LambdaQueryWrapper<TAiTask>()
+                    .in(TAiTask::getStatus, List.of(AiScoringService.TASK_QUEUED, AiScoringService.TASK_RUNNING, AiScoringService.TASK_CALLBACK_PENDING)));
+            int queueSlots = Math.max(0, aiScoringService.maxQueuedTasks() - (inFlight == null ? 0 : inFlight.intValue()));
+            slots = Math.min(threadSlots, queueSlots);
+            if (slots <= 0) {
+                return;
+            }
+        }
         List<TAiTask> pending = taskMapper.selectList(new LambdaQueryWrapper<TAiTask>()
-                .eq(TAiTask::getStatus, "pending")
+                .eq(TAiTask::getStatus, AiScoringService.TASK_PENDING)
+                .and(w -> w.isNull(TAiTask::getDispatchStatus)
+                        .or().in(TAiTask::getDispatchStatus, List.of("not_dispatched", "dispatch_failed")))
                 .orderByAsc(TAiTask::getCreatedAt)
                 .last("limit " + slots));
         for (TAiTask task : pending) {
-            if (!claim(task)) {
+            if (!aiScoringService.canSafelyDispatchTask(task)) {
+                continue;
+            }
+            if (!claim(task, queueMode)) {
                 continue;
             }
             activeTasks.incrementAndGet();
             executor.submit(() -> {
                 try {
-                    aiScoringService.logTask(task, "INFO", "后台调度器已领取任务，进入模型评分", 0);
+                    aiScoringService.logTask(task, "INFO", queueMode ? "后台调度器已领取任务，准备写入可靠队列" : "后台调度器已领取任务，进入模型评分", 0);
                     aiScoringService.processTask(task.getId());
                 } catch (Exception ignored) {
-                    // processTask 已负责写失败状态和错误日志，这里只保证并发计数释放。
+                    // processTask 已负责写失败/补偿状态和错误日志，这里只保证并发计数释放。
                 } finally {
                     activeTasks.decrementAndGet();
                 }
@@ -84,38 +107,48 @@ public class AiTaskDispatcherService {
         return Math.min(maxConcurrentTasks, Math.max(1, runtimeConfigService.getInt("AI_MAX_CONCURRENT_TASKS", maxConcurrentTasks)));
     }
 
-    private boolean claim(TAiTask task) {
-        TAiTask update = new TAiTask();
-        update.setStatus("running");
-        update.setStartTime(LocalDateTime.now());
-        int updated = taskMapper.update(update, new LambdaQueryWrapper<TAiTask>()
-                .eq(TAiTask::getId, task.getId())
-                .eq(TAiTask::getStatus, "pending"));
+    public int maxQueuedTasks() {
+        return aiScoringService.maxQueuedTasks();
+    }
+
+    private boolean claim(TAiTask task, boolean queueMode) {
+        LocalDateTime now = LocalDateTime.now();
+        int updated;
+        if (queueMode) {
+            // 队列模式：原子置 dispatch_status='dispatching'，任务保持 status='pending'、start_time=NULL，绝不误标 running
+            updated = taskMapper.update(null, new LambdaUpdateWrapper<TAiTask>()
+                    .eq(TAiTask::getId, task.getId())
+                    .eq(TAiTask::getStatus, AiScoringService.TASK_PENDING)
+                    .and(w -> w.isNull(TAiTask::getDispatchStatus)
+                            .or().in(TAiTask::getDispatchStatus, List.of("not_dispatched", "dispatch_failed")))
+                    .set(TAiTask::getDispatchStatus, "dispatching")
+                    .set(TAiTask::getDispatchStartedAt, now));
+        } else {
+            updated = taskMapper.update(null, new LambdaUpdateWrapper<TAiTask>()
+                    .eq(TAiTask::getId, task.getId())
+                    .eq(TAiTask::getStatus, AiScoringService.TASK_PENDING)
+                    .set(TAiTask::getStatus, AiScoringService.TASK_RUNNING)
+                    .set(TAiTask::getDispatchStatus, "not_required")
+                    .set(TAiTask::getStartTime, now)
+                    .set(TAiTask::getHeartbeatAt, now)
+                    .set(TAiTask::getLeaseExpiresAt, now.plusSeconds(aiScoringService.leaseTtlSeconds())));
+        }
         if (updated <= 0) {
             return false;
         }
         TSubmission submission = submissionMapper.selectById(task.getSubmissionId());
-        if (submission != null && !"scoring".equals(submission.getStatus())) {
+        if (submission != null && !"scoring".equals(submission.getStatus()) && !"published".equals(submission.getStatus())) {
             submission.setStatus("scoring");
             submissionMapper.updateById(submission);
         }
-        task.setStatus("running");
-        task.setStartTime(update.getStartTime());
-        return true;
-    }
-
-    private void recoverStaleRunningTasks() {
-        LocalDateTime cutoff = LocalDateTime.now().minusMinutes(runningTimeoutMinutes());
-        List<TAiTask> staleTasks = taskMapper.selectList(new LambdaQueryWrapper<TAiTask>()
-                .eq(TAiTask::getStatus, "running")
-                .lt(TAiTask::getStartTime, cutoff));
-        for (TAiTask task : staleTasks) {
-            task.setStatus("pending");
-            task.setStartTime(null);
-            task.setErrorMessage("任务运行超时，已重新排队");
-            taskMapper.updateById(task);
-            aiScoringService.logTask(task, "WARN", "任务运行超时，后台调度器已重新排队", 0);
+        if (!queueMode) {
+            task.setStatus(AiScoringService.TASK_RUNNING);
+            task.setStartTime(now);
+        } else {
+            task.setDispatchStatus("dispatching");
+            task.setDispatchStartedAt(now);
         }
+        return true;
     }
 
     @PreDestroy
@@ -127,6 +160,7 @@ public class AiTaskDispatcherService {
         return runtimeConfigService.getBoolean("AI_DISPATCHER_ENABLED", dispatcherEnabled);
     }
 
+    @SuppressWarnings("unused")
     private int runningTimeoutMinutes() {
         return Math.max(5, runtimeConfigService.getInt("AI_RUNNING_TIMEOUT_MINUTES", runningTimeoutMinutes));
     }

@@ -616,12 +616,14 @@ public class AssignmentApiController {
             dimension.put("weight", maxScore);
             dimension.put("max_score", maxScore);
             dimension.put("criteria", normalizedItem.getCriteria());
-            dimension.put("scoring_method", item.getScoringMethod());
+            dimension.put("scoring_method", normalizedItem.getScoringMethod());
             if (item.getTargetLanguage() != null && !item.getTargetLanguage().isBlank()) dimension.put("target_language", item.getTargetLanguage());
             dimension.put("scoring_bands", scaledBands);
-            if (isManualReviewItem(item)) {
+            if (isManualReviewItem(normalizedItem)) {
                 dimension.put("manual_review_required", true);
-                dimension.put("manual_review_reason", "系统交互性需要教师结合运行输入输出效果手动评分。");
+                dimension.put("manual_review_reason", RubricScoringPolicy.isAiProcessText(name)
+                        ? "AI过程性应用需由教师结合学生提交的 AI 交互记录手动评分，系统不调用大模型自动打分。"
+                        : "系统交互性需要教师结合运行输入输出效果手动评分。");
             }
             dimension.put("items", List.of(Map.of(
                     "name", item.getPointName(),
@@ -631,12 +633,20 @@ public class AssignmentApiController {
             )));
             dimensions.add(dimension);
         }
-        return Map.of(
-                "rubric_name", "归一化评分标准",
-                "total_score", 100,
-                "normalization_formula", "归一化满分 = 原始满分 / 勾选项原始满分之和 × 100",
-                "dimensions", dimensions
-        );
+        BigDecimal manualMaxScore = dimensions.stream()
+                .filter(d -> RubricScoringPolicy.MANUAL.equals(RubricScoringPolicy.method(d)))
+                .map(d -> new BigDecimal(String.valueOf(d.getOrDefault("max_score", 0))))
+                .reduce(BigDecimal.ZERO, BigDecimal::add)
+                .setScale(2, RoundingMode.HALF_UP);
+        BigDecimal autoMaxScore = BigDecimal.valueOf(100).subtract(manualMaxScore).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("rubric_name", "归一化评分标准");
+        result.put("total_score", 100);
+        result.put("auto_max_score", autoMaxScore);
+        result.put("manual_max_score", manualMaxScore);
+        result.put("normalization_formula", "归一化满分 = 原始满分 / 勾选项原始满分之和 × 100");
+        result.put("dimensions", dimensions);
+        return result;
     }
 
     private boolean isManualReviewItem(TRubricTemplateItem item) {

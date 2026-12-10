@@ -71,7 +71,15 @@ public class PdfExportService {
             throw BusinessException.notFound("提交不存在");
         }
         TUser student = userMapper.selectById(submission.getStudentId());
-        TAiReport report = reportMapper.selectById(submission.getCurrentReportId());
+        TAiReport report = submission.getCurrentReportId() == null ? null : reportMapper.selectById(submission.getCurrentReportId());
+        if (report == null) {
+            report = reportMapper.selectOne(new LambdaQueryWrapper<TAiReport>()
+                    .eq(TAiReport::getSubmissionId, submissionId)
+                    .orderByDesc(TAiReport::getCurrent)
+                    .orderByDesc(TAiReport::getRoundNo)
+                    .orderByDesc(TAiReport::getId)
+                    .last("limit 1"));
+        }
         TTeacherReview review = reviewMapper.selectOne(new LambdaQueryWrapper<TTeacherReview>()
                 .eq(TTeacherReview::getSubmissionId, submissionId)
                 .orderByDesc(TTeacherReview::getCreatedAt)
@@ -185,6 +193,9 @@ public class PdfExportService {
         candidates.add("/System/Library/Fonts/STHeiti Light.ttc,0");
         candidates.add("/System/Library/Fonts/STHeiti Medium.ttc,0");
         candidates.add("/System/Library/Fonts/Supplemental/Songti.ttc,0");
+        candidates.add("C:/Windows/Fonts/simhei.ttf");
+        candidates.add("C:/Windows/Fonts/msyh.ttc,0");
+        candidates.add("C:/Windows/Fonts/simsun.ttc,0");
         return candidates;
     }
 

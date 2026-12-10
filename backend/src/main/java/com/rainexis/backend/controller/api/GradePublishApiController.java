@@ -1,26 +1,34 @@
 package com.rainexis.backend.controller.api;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rainexis.backend.common.ApiResponse;
 import com.rainexis.backend.common.BusinessException;
 import com.rainexis.backend.entity.TAiReport;
 import com.rainexis.backend.entity.TAssignment;
 import com.rainexis.backend.entity.TGradePublish;
+import com.rainexis.backend.entity.TRubric;
 import com.rainexis.backend.entity.TSubmission;
 import com.rainexis.backend.entity.TTeacherReview;
 import com.rainexis.backend.mapper.TAiReportMapper;
 import com.rainexis.backend.mapper.TAssignmentMapper;
 import com.rainexis.backend.mapper.TGradePublishMapper;
+import com.rainexis.backend.mapper.TRubricMapper;
 import com.rainexis.backend.mapper.TSubmissionMapper;
 import com.rainexis.backend.mapper.TTeacherReviewMapper;
 import com.rainexis.backend.security.AuthContext;
 import com.rainexis.backend.service.business.AccessControlService;
+import com.rainexis.backend.service.business.RubricScoringPolicy;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -43,6 +51,10 @@ public class GradePublishApiController {
     private final TTeacherReviewMapper reviewMapper;
     private final TAiReportMapper reportMapper;
     private final AccessControlService accessControlService;
+    @Autowired(required = false)
+    private ObjectMapper objectMapper;
+    @Autowired(required = false)
+    private TRubricMapper rubricMapper;
 
     public GradePublishApiController(TGradePublishMapper publishMapper,
                                      TSubmissionMapper submissionMapper,
@@ -137,8 +149,11 @@ public class GradePublishApiController {
             throw BusinessException.notFound("成绩尚未发布");
         }
         TSubmission submission = submissionMapper.selectById(publish.getSubmissionId());
-        TTeacherReview review = latestReview(publish.getSubmissionId());
-        TAiReport report = latestReport(publish.getSubmissionId());
+        TTeacherReview review = publish.getReportId() == null ? null : reviewMapper.selectById(publish.getReportId());
+        if (review == null || !publish.getSubmissionId().equals(review.getSubmissionId())) {
+            review = latestReview(publish.getSubmissionId());
+        }
+        TAiReport report = resolvePublishedReport(submission, review);
         return ApiResponse.ok(Map.of("publish", publish, "submission", submission, "teacherReview", review == null ? "" : review, "aiReport", report));
     }
 
@@ -150,10 +165,30 @@ public class GradePublishApiController {
                 .last("limit 1"));
     }
 
-    private TAiReport latestReport(Long submissionId) {
+    private TAiReport resolvePublishedReport(TSubmission submission, TTeacherReview review) {
+        Long submissionId = submission.getId();
+        if (review != null && review.getAiReportId() != null) {
+            TAiReport reviewed = reportMapper.selectById(review.getAiReportId());
+            if (reviewed != null && submissionId.equals(reviewed.getSubmissionId())) {
+                return reviewed;
+            }
+        }
+        return currentReport(submission);
+    }
+
+    private TAiReport currentReport(TSubmission submission) {
+        Long submissionId = submission.getId();
+        if (submission.getCurrentReportId() != null) {
+            TAiReport current = reportMapper.selectById(submission.getCurrentReportId());
+            if (current != null && submissionId.equals(current.getSubmissionId())) {
+                return current;
+            }
+        }
         TAiReport report = reportMapper.selectOne(new LambdaQueryWrapper<TAiReport>()
                 .eq(TAiReport::getSubmissionId, submissionId)
-                .orderByDesc(TAiReport::getCreatedAt)
+                .orderByDesc(TAiReport::getCurrent)
+                .orderByDesc(TAiReport::getRoundNo)
+                .orderByDesc(TAiReport::getId)
                 .last("limit 1"));
         if (report == null) {
             throw BusinessException.notFound("AI 报告不存在");
@@ -162,7 +197,8 @@ public class GradePublishApiController {
     }
 
     private TGradePublish publishSubmission(TSubmission submission, TTeacherReview review) {
-        latestReport(submission.getId());
+        TAiReport report = resolvePublishedReport(submission, review);
+        ensureManualDimensionsCompleted(submission, report, review);
         BigDecimal score = finalPublishedScore(review.getFinalScore(), submission);
         TGradePublish publish = publishMapper.selectOne(new LambdaQueryWrapper<TGradePublish>()
                 .eq(TGradePublish::getSubmissionId, submission.getId())
@@ -187,9 +223,67 @@ public class GradePublishApiController {
         return publish;
     }
 
+    private void ensureManualDimensionsCompleted(TSubmission submission, TAiReport report, TTeacherReview review) {
+        if (review == null || review.getFinalScore() == null) {
+            throw BusinessException.conflict("教师复核总分缺失，不能发布成绩");
+        }
+        ObjectMapper mapper = this.objectMapper != null ? this.objectMapper : new ObjectMapper();
+        TAssignment assignment = assignmentMapper.selectById(submission.getAssignmentId());
+        Set<String> requiredManual = new LinkedHashSet<>();
+        String rubricJson = assignment == null ? null : assignment.getNormalizedRubricJson();
+        if ((rubricJson == null || rubricJson.isBlank()) && rubricMapper != null && assignment != null) {
+            TRubric active = rubricMapper.selectOne(new LambdaQueryWrapper<TRubric>()
+                    .eq(TRubric::getAssignmentId, assignment.getId())
+                    .eq(TRubric::getIsActive, (byte) 1)
+                    .orderByDesc(TRubric::getRubricVersion)
+                    .last("limit 1"));
+            if (active != null) {
+                rubricJson = active.getRubricJson();
+            }
+        }
+        if (rubricJson != null && !rubricJson.isBlank()) {
+            try {
+                Map<String, Object> rubric = mapper.readValue(rubricJson, new TypeReference<>() {});
+                List<Map<String, Object>> dims = mapper.convertValue(rubric.getOrDefault("dimensions", List.of()), new TypeReference<>() {});
+                for (Map<String, Object> dim : dims) {
+                    if (RubricScoringPolicy.MANUAL.equals(RubricScoringPolicy.method(dim))) {
+                        String name = String.valueOf(dim.getOrDefault("name", "")).trim();
+                        if (!name.isBlank()) requiredManual.add(name);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        if (requiredManual.isEmpty()) {
+            return;
+        }
+        if (report != null && "manual".equals(report.getModelName())) {
+            return;
+        }
+        String scoreJson = review.getModifiedJson();
+        if (scoreJson == null || scoreJson.isBlank()) {
+            throw BusinessException.conflict("存在未完成的人工评分项，不能发布成绩");
+        }
+        try {
+            List<Map<String, Object>> rows = mapper.readValue(scoreJson, new TypeReference<>() {});
+            for (String requiredName : requiredManual) {
+                boolean completed = rows.stream().anyMatch(row -> requiredName.equals(String.valueOf(row.getOrDefault("name", "")).trim())
+                        && "completed".equals(row.get("manual_review_status"))
+                        && row.get("score") != null
+                        && !row.get("score").toString().isBlank());
+                if (!completed) {
+                    throw BusinessException.conflict("存在未完成的人工评分项 [" + requiredName + "]，不能发布成绩");
+                }
+            }
+        } catch (BusinessException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw BusinessException.conflict("教师复核评分明细格式异常，不能发布成绩");
+        }
+    }
+
     private BigDecimal finalPublishedScore(BigDecimal reviewScore, TSubmission submission) {
         if (reviewScore == null) {
-            return BigDecimal.ZERO;
+            throw BusinessException.conflict("教师复核总分缺失，不能发布成绩");
         }
         if (!Boolean.TRUE.equals(submission.getLate())) {
             return reviewScore;

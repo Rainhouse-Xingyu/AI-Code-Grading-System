@@ -420,8 +420,11 @@ public class RubricParserService {
         value.put("criteria", criteria == null ? "" : criteria);
         value.put("items", List.of(Map.of("name", name, "max_score", maxScore, "criteria", criteria == null ? "" : criteria)));
         if (isManualReviewName(name)) {
+            value.put("scoring_method", RubricScoringPolicy.MANUAL);
             value.put("manual_review_required", true);
-            value.put("manual_review_reason", "该维度需要教师结合系统运行交互效果手动评分。");
+            value.put("manual_review_reason", RubricScoringPolicy.isAiProcessText(name)
+                    ? "AI过程性应用需由教师结合学生提交的 AI 交互记录手动评分，系统不调用大模型自动打分。"
+                    : "该维度需要教师结合系统运行交互效果手动评分。");
         }
         return value;
     }
@@ -499,7 +502,7 @@ public class RubricParserService {
     }
 
     private boolean isManualReviewName(String value) {
-        return value != null && value.contains("系统交互");
+        return value != null && (value.contains("系统交互") || RubricScoringPolicy.isAiProcessText(value));
     }
 
     private List<String> normalizeLines(List<String> rawLines) {

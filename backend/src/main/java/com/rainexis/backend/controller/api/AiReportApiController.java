@@ -1,19 +1,33 @@
 package com.rainexis.backend.controller.api;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rainexis.backend.common.ApiResponse;
 import com.rainexis.backend.common.BusinessException;
 import com.rainexis.backend.entity.TAssignment;
+import com.rainexis.backend.entity.TAiCallUsage;
 import com.rainexis.backend.entity.TAiReport;
+import com.rainexis.backend.entity.TGradePublish;
+import com.rainexis.backend.entity.TProjectStructure;
+import com.rainexis.backend.entity.TRubric;
 import com.rainexis.backend.entity.TSubmission;
+import com.rainexis.backend.entity.TTeacherReview;
 import com.rainexis.backend.mapper.TAssignmentMapper;
+import com.rainexis.backend.mapper.TAiCallUsageMapper;
 import com.rainexis.backend.mapper.TAiReportMapper;
+import com.rainexis.backend.mapper.TGradePublishMapper;
+import com.rainexis.backend.mapper.TProjectStructureMapper;
+import com.rainexis.backend.mapper.TRubricMapper;
 import com.rainexis.backend.mapper.TSubmissionMapper;
+import com.rainexis.backend.mapper.TTeacherReviewMapper;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.web.bind.annotation.RequestParam;
 import com.rainexis.backend.security.AuthContext;
 import com.rainexis.backend.security.AuthUser;
 import com.rainexis.backend.service.business.AccessControlService;
+import com.rainexis.backend.service.business.RubricScoringPolicy;
 import com.rainexis.backend.service.business.RuntimeConfigService;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -46,6 +60,16 @@ public class AiReportApiController {
     private final String localModel;
     private final RuntimeConfigService runtimeConfigService;
     private final ObjectMapper objectMapper;
+    @Autowired(required = false)
+    private TAiCallUsageMapper callUsageMapper;
+    @Autowired(required = false)
+    private TGradePublishMapper publishMapper;
+    @Autowired(required = false)
+    private TTeacherReviewMapper reviewMapper;
+    @Autowired(required = false)
+    private TProjectStructureMapper structureMapper;
+    @Autowired(required = false)
+    private TRubricMapper rubricMapper;
 
     public AiReportApiController(TAiReportMapper reportMapper,
                                  TSubmissionMapper submissionMapper,
@@ -72,13 +96,120 @@ public class AiReportApiController {
         return ApiResponse.ok(latestReport(submissionId));
     }
 
+    /** M02-R1: 教师查看某份提交的 AI 交互参考材料与人工评分维度配置（只读参考，不参与自动模型打分） */
+    @GetMapping("/{submissionId}/reference-materials")
+    public ApiResponse<Map<String, Object>> referenceMaterials(@PathVariable Long submissionId) {
+        AuthContext.requireTeacher();
+        TSubmission submission = accessControlService.requireTeacherSubmissionAccess(submissionId);
+        Map<String, Object> aiProcess = Map.of();
+        if (structureMapper != null && submission.getProjectStructureId() != null) {
+            TProjectStructure structure = structureMapper.selectById(submission.getProjectStructureId());
+            if (structure != null && structure.getStructureJson() != null && !structure.getStructureJson().isBlank()) {
+                try {
+                    Map<String, Object> parsed = objectMapper.readValue(structure.getStructureJson(), new TypeReference<>() {});
+                    if (parsed.get("ai_process") instanceof Map<?, ?> map) {
+                        aiProcess = objectMapper.convertValue(map, new TypeReference<>() {});
+                    }
+                } catch (Exception ignored) {
+                    aiProcess = Map.of();
+                }
+            }
+        }
+        int totalFiles = aiProcess.get("total_json_files") instanceof Number n ? n.intValue() : 0;
+        int validFiles = aiProcess.get("valid_json_files") instanceof Number n ? n.intValue() : 0;
+        int messageCount = aiProcess.get("message_count") instanceof Number n ? n.intValue() : 0;
+        boolean submitted = Boolean.TRUE.equals(aiProcess.get("submitted")) || totalFiles > 0;
+        String status;
+        String notice;
+        if (!submitted || totalFiles <= 0) {
+            status = "not_submitted";
+            notice = "学生未提交 AI 交互记录（仅供参考，不自动给 0 分，请教师结合实际情况人工评分）";
+        } else if (validFiles <= 0) {
+            status = "corrupted";
+            notice = "检测到 " + totalFiles + " 个 AI 交互 JSON 文件，但均无法解析（仅供参考，不阻断源码评分，请教师核查原始材料）";
+        } else if (validFiles < totalFiles || messageCount < 2) {
+            status = "incomplete";
+            notice = "检测到 " + totalFiles + " 个 AI 交互 JSON（可解析 " + validFiles + " 个，约 " + messageCount + " 条消息），交互记录可能不完整，请教师人工核查";
+        } else {
+            status = "valid";
+            notice = "检测到 " + validFiles + " 个有效 AI 交互 JSON（约 " + messageCount + " 条消息），可供教师人工评分参考";
+        }
+        Map<String, Object> aiInteraction = new LinkedHashMap<>();
+        aiInteraction.put("submitted", submitted);
+        aiInteraction.put("status", status);
+        aiInteraction.put("notice", notice);
+        aiInteraction.put("totalJsonFiles", totalFiles);
+        aiInteraction.put("validJsonFiles", validFiles);
+        aiInteraction.put("messageCount", messageCount);
+        aiInteraction.put("files", aiProcess.getOrDefault("files", List.of()));
+
+        TAssignment assignment = assignmentMapper.selectById(submission.getAssignmentId());
+        String rubricJson = assignment == null ? null : assignment.getNormalizedRubricJson();
+        if ((rubricJson == null || rubricJson.isBlank()) && rubricMapper != null && assignment != null) {
+            TRubric active = rubricMapper.selectOne(new LambdaQueryWrapper<TRubric>()
+                    .eq(TRubric::getAssignmentId, assignment.getId())
+                    .eq(TRubric::getIsActive, (byte) 1)
+                    .orderByDesc(TRubric::getRubricVersion)
+                    .last("limit 1"));
+            if (active != null) {
+                rubricJson = active.getRubricJson();
+            }
+        }
+        BigDecimal autoMaxScore = BigDecimal.ZERO;
+        BigDecimal manualMaxScore = BigDecimal.ZERO;
+        List<Map<String, Object>> manualDimensions = new ArrayList<>();
+        if (rubricJson != null && !rubricJson.isBlank()) {
+            try {
+                Map<String, Object> rubric = objectMapper.readValue(rubricJson, new TypeReference<>() {});
+                List<Map<String, Object>> dims = objectMapper.convertValue(rubric.getOrDefault("dimensions", List.of()), new TypeReference<>() {});
+                for (Map<String, Object> dim : dims) {
+                    BigDecimal max = decimal(dim.getOrDefault("max_score", dim.getOrDefault("weight", 0)));
+                    if (RubricScoringPolicy.MANUAL.equals(RubricScoringPolicy.method(dim))) {
+                        manualMaxScore = manualMaxScore.add(max);
+                        Map<String, Object> m = new LinkedHashMap<>();
+                        m.put("name", dim.get("name"));
+                        m.put("max_score", max);
+                        m.put("criteria", dim.getOrDefault("criteria", ""));
+                        m.put("scoring_bands", dim.getOrDefault("scoring_bands", List.of()));
+                        m.put("manual_review_reason", dim.getOrDefault("manual_review_reason", ""));
+                        m.put("is_ai_process", RubricScoringPolicy.isAiProcessDimension(dim));
+                        manualDimensions.add(m);
+                    } else {
+                        autoMaxScore = autoMaxScore.add(max);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("submissionId", submissionId);
+        payload.put("assignmentId", submission.getAssignmentId());
+        payload.put("fileName", submission.getFileName());
+        payload.put("aiInteraction", aiInteraction);
+        payload.put("autoMaxScore", autoMaxScore.setScale(2, RoundingMode.HALF_UP));
+        payload.put("manualMaxScore", manualMaxScore.setScale(2, RoundingMode.HALF_UP));
+        payload.put("manualDimensions", manualDimensions);
+        return ApiResponse.ok(payload);
+    }
+
     @GetMapping("/{submissionId}/history")
-    public ApiResponse<List<TAiReport>> teacherReportHistory(@PathVariable Long submissionId) {
+    public ApiResponse<List<TAiReport>> teacherReportHistory(
+            @PathVariable Long submissionId,
+            @RequestParam(name = "model_name", required = false) String modelName,
+            @RequestParam(name = "round_no", required = false) Integer roundNo) {
         AuthContext.requireTeacher();
         accessControlService.requireTeacherSubmissionAccess(submissionId);
-        return ApiResponse.ok(reportMapper.selectList(new LambdaQueryWrapper<TAiReport>()
-                .eq(TAiReport::getSubmissionId, submissionId)
-                .orderByDesc(TAiReport::getCreatedAt)));
+        LambdaQueryWrapper<TAiReport> query = new LambdaQueryWrapper<TAiReport>()
+                .eq(TAiReport::getSubmissionId, submissionId);
+        if (modelName != null && !modelName.isBlank()) {
+            query.like(TAiReport::getModelName, modelName.trim());
+        }
+        if (roundNo != null && roundNo > 0) {
+            query.eq(TAiReport::getRoundNo, roundNo);
+        }
+        return ApiResponse.ok(reportMapper.selectList(query
+                .orderByDesc(TAiReport::getRoundNo)
+                .orderByDesc(TAiReport::getId)));
     }
 
     @PostMapping("/{submissionId}/manual")
@@ -114,7 +245,16 @@ public class AiReportApiController {
         report.setTokenUsage(0);
         report.setReportMarkdown(manualMarkdown(assignment, total, rows, issues, request == null ? null : request.reportMarkdown()));
         report.setCreatedAt(LocalDateTime.now());
+        report.setRoundNo(nextRoundNo(submissionId));
+        report.setCurrent(true);
+        report.setReportStatus("manual");
         reportMapper.insert(report);
+        if (report.getId() != null) {
+            reportMapper.update(null, new LambdaUpdateWrapper<TAiReport>()
+                    .eq(TAiReport::getSubmissionId, submissionId)
+                    .ne(TAiReport::getId, report.getId())
+                    .set(TAiReport::getCurrent, false));
+        }
         submission.setStatus("scored");
         submission.setCurrentScore(total);
         submission.setCurrentReportId(report.getId());
@@ -126,18 +266,33 @@ public class AiReportApiController {
     public ApiResponse<TAiReport> myReport(@PathVariable Long submissionId) {
         AuthContext.requireStudent();
         accessControlService.requireStudentOwnSubmission(submissionId);
-        return ApiResponse.ok(latestReport(submissionId));
+        // M02-04: If published, student always sees the exact reviewed/published AI report rather than an unreviewed rescore.
+        TAiReport publishedReport = publishedReportIfPresent(submissionId);
+        return ApiResponse.ok(publishedReport != null ? publishedReport : latestReport(submissionId));
     }
 
     @GetMapping("/token-quota")
     public ApiResponse<Map<String, Object>> tokenQuota() {
         AuthContext.requireTeacher();
-        long used = reportMapper.selectList(new LambdaQueryWrapper<TAiReport>()
+        List<TAiCallUsage> ledgerRows = callUsageMapper == null ? List.of() : callUsageMapper.selectList(null);
+        java.util.Set<Long> ledgerTaskIds = new java.util.HashSet<>();
+        long ledgerUsed = 0L;
+        for (TAiCallUsage usage : ledgerRows) {
+            if (usage.getTaskId() != null) {
+                ledgerTaskIds.add(usage.getTaskId());
+            }
+            if (isDeepSeekUsage(usage) && usage.getTotalTokens() != null) {
+                ledgerUsed += usage.getTotalTokens();
+            }
+        }
+        long legacyUsed = reportMapper.selectList(new LambdaQueryWrapper<TAiReport>()
                         .isNotNull(TAiReport::getTokenUsage))
                 .stream()
+                .filter(report -> report.getTaskId() == null || !ledgerTaskIds.contains(report.getTaskId()))
                 .filter(this::isDeepSeekReport)
                 .mapToLong(report -> report.getTokenUsage() == null ? 0L : report.getTokenUsage())
                 .sum();
+        long used = ledgerUsed + legacyUsed;
         long quota = Math.max(1L, runtimeConfigService.getLong("DEEPSEEK_TOKEN_QUOTA", deepSeekTokenQuota));
         long remaining = Math.max(0L, quota - used);
         BigDecimal percent = BigDecimal.valueOf(used)
@@ -162,12 +317,98 @@ public class AiReportApiController {
         Map<Long, Map<String, Object>> byAssignment = new LinkedHashMap<>();
         Map<String, Map<String, Object>> byProvider = new LinkedHashMap<>();
         long totalTokens = 0;
+        long totalPromptTokens = 0;
+        long totalCompletionTokens = 0;
+        long totalReasoningTokens = 0;
+        long totalNonReasoningTokens = 0;
+        long totalCachedPromptTokens = 0;
+        long totalCacheMissTokens = 0;
+        long cacheReportedCalls = 0;
+        long failedAndRecoveryTokens = 0;
         long totalReports = 0;
+        long usageCallCount = 0;
+        long knownUsageCalls = 0;
+        long unknownUsageCalls = 0;
+        long reconciledUnknownCalls = 0;
+        java.util.Set<Long> successTaskIds = new java.util.HashSet<>();
+        Map<Long, Long> tokensByTask = new LinkedHashMap<>();
+
+        List<TAiCallUsage> ledgerRows = callUsageMapper == null
+                ? List.of()
+                : callUsageMapper.selectList(new LambdaQueryWrapper<TAiCallUsage>()
+                        .orderByDesc(TAiCallUsage::getCreatedAt));
+        java.util.Set<Long> ledgerTaskIds = new java.util.HashSet<>();
+        java.util.Set<Long> countedTaskIds = new java.util.HashSet<>();
+        for (TAiCallUsage usage : ledgerRows) {
+            if (usage.getTaskId() != null) {
+                ledgerTaskIds.add(usage.getTaskId());
+            }
+            TSubmission submission = submissionMapper.selectById(usage.getSubmissionId());
+            if (submission == null) {
+                continue;
+            }
+            TAssignment assignment = assignmentMapper.selectById(submission.getAssignmentId());
+            if (!accessControlService.canReadAssignmentStats(current, assignment)
+                    || !accessControlService.canTeacherAccessSubmission(submission)) {
+                continue;
+            }
+            if ("reconciled_unknown".equalsIgnoreCase(usage.getUsageSource())) {
+                reconciledUnknownCalls++;
+                continue;
+            }
+            usageCallCount++;
+            boolean known = "actual".equalsIgnoreCase(usage.getUsageSource()) && usage.getTotalTokens() != null;
+            if (known) {
+                knownUsageCalls++;
+            } else {
+                unknownUsageCalls++;
+            }
+            long tokens = usage.getTotalTokens() == null ? 0L : usage.getTotalTokens();
+            long pTok = usage.getPromptTokens() == null ? 0L : usage.getPromptTokens();
+            long cTok = usage.getCompletionTokens() == null ? 0L : usage.getCompletionTokens();
+            long rTok = usage.getReasoningTokens() == null ? 0L : usage.getReasoningTokens();
+            long nrTok = usage.getNonReasoningTokens() != null
+                    ? usage.getNonReasoningTokens()
+                    : (usage.getCompletionTokens() != null && usage.getReasoningTokens() != null ? Math.max(0L, cTok - rTok) : 0L);
+            totalPromptTokens += pTok;
+            totalCompletionTokens += cTok;
+            totalReasoningTokens += rTok;
+            totalNonReasoningTokens += nrTok;
+            if (usage.getCachedPromptTokens() != null || usage.getCacheMissTokens() != null) {
+                cacheReportedCalls++;
+                if (usage.getCachedPromptTokens() != null) totalCachedPromptTokens += usage.getCachedPromptTokens();
+                if (usage.getCacheMissTokens() != null) totalCacheMissTokens += usage.getCacheMissTokens();
+            }
+            if (!"success".equalsIgnoreCase(usage.getStatus())) {
+                failedAndRecoveryTokens += tokens;
+            } else if (usage.getTaskId() != null) {
+                successTaskIds.add(usage.getTaskId());
+            }
+            if (usage.getTaskId() != null) {
+                tokensByTask.merge(usage.getTaskId(), tokens, Long::sum);
+            }
+            String modelName = blankToUnknown(usage.getModelName());
+            String provider = providerOfUsage(usage, modelName);
+            totalTokens += tokens;
+            if (usage.getTaskId() == null || countedTaskIds.add(usage.getTaskId())) {
+                totalReports++;
+            }
+            increment(byModel, modelName, tokens, "modelName", modelName);
+            increment(byProvider, provider, tokens, "provider", provider);
+            Map<String, Object> assignmentMeta = new LinkedHashMap<>();
+            assignmentMeta.put("assignmentId", assignment.getId());
+            assignmentMeta.put("title", assignment.getTitle());
+            assignmentMeta.put("className", assignment.getClassName());
+            increment(byAssignment, assignment.getId(), tokens, assignmentMeta);
+        }
 
         List<TAiReport> reports = reportMapper.selectList(new LambdaQueryWrapper<TAiReport>()
                 .isNotNull(TAiReport::getTokenUsage)
                 .orderByDesc(TAiReport::getCreatedAt));
         for (TAiReport report : reports) {
+            if (report.getTaskId() != null && ledgerTaskIds.contains(report.getTaskId())) {
+                continue;
+            }
             TSubmission submission = submissionMapper.selectById(report.getSubmissionId());
             if (submission == null) {
                 continue;
@@ -191,24 +432,105 @@ public class AiReportApiController {
             increment(byAssignment, assignment.getId(), tokens, assignmentMeta);
         }
 
+        long successTaskTotalTokens = successTaskIds.stream().mapToLong(id -> tokensByTask.getOrDefault(id, 0L)).sum();
+        double avgTokensPerSuccessTask = successTaskIds.isEmpty() ? 0.0
+                : Math.round((successTaskTotalTokens * 100.0) / successTaskIds.size()) / 100.0;
+
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("totalTokens", totalTokens);
+        payload.put("promptTokens", totalPromptTokens);
+        payload.put("completionTokens", totalCompletionTokens);
+        payload.put("reasoningTokens", totalReasoningTokens);
+        payload.put("nonReasoningTokens", totalNonReasoningTokens);
+        payload.put("cachedPromptTokens", cacheReportedCalls > 0 ? totalCachedPromptTokens : null);
+        payload.put("cacheMissTokens", cacheReportedCalls > 0 ? totalCacheMissTokens : null);
+        payload.put("cacheReportedCalls", cacheReportedCalls);
+        payload.put("failedAndRecoveryTokens", failedAndRecoveryTokens);
+        payload.put("avgTokensPerSuccessTask", avgTokensPerSuccessTask);
         payload.put("reportCount", totalReports);
+        payload.put("taskCount", countedTaskIds.size());
+        payload.put("usageCallCount", usageCallCount);
+        payload.put("knownUsageCalls", knownUsageCalls);
+        payload.put("unknownUsageCalls", unknownUsageCalls);
+        payload.put("reconciledUnknownCalls", reconciledUnknownCalls);
         payload.put("byModel", byModel.values());
         payload.put("byProvider", byProvider.values());
         payload.put("byAssignment", byAssignment.values());
         return ApiResponse.ok(payload);
     }
 
+    private boolean isDeepSeekUsage(TAiCallUsage usage) {
+        if (usage == null) {
+            return false;
+        }
+        if ("local".equalsIgnoreCase(usage.getProvider())) {
+            return false;
+        }
+        if ("deepseek".equalsIgnoreCase(usage.getProvider())) {
+            return true;
+        }
+        String modelName = blankToUnknown(usage.getModelName());
+        return !isLocalModelName(modelName) && modelName.toLowerCase(Locale.ROOT).contains("deepseek");
+    }
+
+    private String providerOfUsage(TAiCallUsage usage, String modelName) {
+        if (usage != null && "local".equalsIgnoreCase(usage.getProvider())) {
+            return "本地模型";
+        }
+        if (usage != null && "deepseek".equalsIgnoreCase(usage.getProvider())) {
+            return "DeepSeek";
+        }
+        return providerOf(modelName);
+    }
+
+    /** M02-04: Unified deterministic current-report lookup (authoritative current_report_id first, never timestamp-only). */
     private TAiReport latestReport(Long submissionId) {
+        TSubmission submission = submissionMapper.selectById(submissionId);
+        if (submission != null && submission.getCurrentReportId() != null) {
+            TAiReport current = reportMapper.selectById(submission.getCurrentReportId());
+            if (current != null && submissionId.equals(current.getSubmissionId())) {
+                return current;
+            }
+        }
         TAiReport report = reportMapper.selectOne(new LambdaQueryWrapper<TAiReport>()
                 .eq(TAiReport::getSubmissionId, submissionId)
-                .orderByDesc(TAiReport::getCreatedAt)
+                .orderByDesc(TAiReport::getCurrent)
+                .orderByDesc(TAiReport::getRoundNo)
+                .orderByDesc(TAiReport::getId)
                 .last("limit 1"));
         if (report == null) {
             throw BusinessException.notFound("AI 报告不存在");
         }
         return report;
+    }
+
+    private TAiReport publishedReportIfPresent(Long submissionId) {
+        if (publishMapper == null || reviewMapper == null) {
+            return null;
+        }
+        TGradePublish publish = publishMapper.selectOne(new LambdaQueryWrapper<TGradePublish>()
+                .eq(TGradePublish::getSubmissionId, submissionId)
+                .eq(TGradePublish::getIsPublished, (byte) 1)
+                .last("limit 1"));
+        if (publish == null || publish.getReportId() == null) {
+            return null;
+        }
+        TTeacherReview review = reviewMapper.selectById(publish.getReportId());
+        if (review == null || review.getAiReportId() == null) {
+            return null;
+        }
+        TAiReport report = reportMapper.selectById(review.getAiReportId());
+        return report != null && submissionId.equals(report.getSubmissionId()) ? report : null;
+    }
+
+    private int nextRoundNo(Long submissionId) {
+        TAiReport latest = reportMapper.selectOne(new LambdaQueryWrapper<TAiReport>()
+                .eq(TAiReport::getSubmissionId, submissionId)
+                .orderByDesc(TAiReport::getRoundNo)
+                .orderByDesc(TAiReport::getId)
+                .last("limit 1"));
+        if (latest == null) return 1;
+        return (latest.getRoundNo() == null || latest.getRoundNo() <= 0 ? 1 : latest.getRoundNo()) + 1;
     }
 
     private List<Map<String, Object>> normalizeManualScores(TAssignment assignment, List<Map<String, Object>> requestedRows) {

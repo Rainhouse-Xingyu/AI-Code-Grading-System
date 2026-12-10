@@ -1,5 +1,7 @@
 package com.rainexis.backend;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rainexis.backend.entity.TAiReport;
@@ -17,9 +19,14 @@ import com.rainexis.backend.mapper.TSubmissionMapper;
 import com.rainexis.backend.service.business.AiScoringService;
 import com.rainexis.backend.service.business.RuntimeConfigService;
 import java.time.LocalDateTime;
+import java.util.Map;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.data.redis.core.ListOperations;
+import org.springframework.data.redis.connection.stream.RecordId;
+import org.springframework.data.redis.connection.stream.StringRecord;
+import org.springframework.data.redis.core.StreamOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -32,6 +39,13 @@ import static org.mockito.Mockito.when;
 class AiScoringServiceQueueTests {
     private final ObjectMapper objectMapper = new ObjectMapper();
 
+    @BeforeAll
+    static void initMybatisLambdaCache() {
+        MapperBuilderAssistant assistant = new MapperBuilderAssistant(new MybatisConfiguration(), "");
+        TableInfoHelper.initTableInfo(assistant, TAiTask.class);
+        TableInfoHelper.initTableInfo(assistant, TAiReport.class);
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"java", "auto"})
     void queueUsesApprovedMaterialsAndAmbiguousProjectsStayUnscored(String language) throws Exception {
@@ -43,7 +57,7 @@ class AiScoringServiceQueueTests {
         TProjectStructureMapper structureMapper = mock(TProjectStructureMapper.class);
         TRubricMapper rubricMapper = mock(TRubricMapper.class);
         StringRedisTemplate redisTemplate = mock(StringRedisTemplate.class);
-        ListOperations<String, String> listOperations = mock(ListOperations.class);
+        StreamOperations<String, Object, Object> streamOperations = mock(StreamOperations.class);
         ObjectProvider<StringRedisTemplate> redisProvider = mock(ObjectProvider.class);
         RuntimeConfigService runtimeConfigService = mock(RuntimeConfigService.class);
 
@@ -78,10 +92,12 @@ class AiScoringServiceQueueTests {
         assignment.setLanguage(language);
         when(assignmentMapper.selectById(7L)).thenReturn(assignment);
         when(redisProvider.getIfAvailable()).thenReturn(redisTemplate);
-        when(redisTemplate.opsForList()).thenReturn(listOperations);
+        when(redisTemplate.opsForStream()).thenReturn(streamOperations);
+        when(streamOperations.add(any(StringRecord.class))).thenReturn(RecordId.of("1700000000000-0"));
         when(runtimeConfigService.getBoolean(eq("AI_QUEUE_ENABLED"), eq(true))).thenReturn(true);
         when(runtimeConfigService.get("AI_REDIS_QUEUE", "ai:grading:tasks")).thenReturn("ai:grading:tasks");
         when(taskMapper.selectById(42L)).thenReturn(task);
+        when(taskMapper.update(eq(null), any())).thenReturn(1);
         when(submissionMapper.selectById(99L)).thenReturn(submission);
         when(structureMapper.selectById(123L)).thenReturn(structure);
         when(rubricMapper.selectOne(any())).thenReturn(rubric);
@@ -117,7 +133,7 @@ class AiScoringServiceQueueTests {
 
         if ("auto".equals(language)) {
             assertThat(queued.getStatus()).isEqualTo("failed");
-            org.mockito.Mockito.verify(listOperations, org.mockito.Mockito.never()).leftPush(any(String.class), any(String.class));
+            org.mockito.Mockito.verify(streamOperations, org.mockito.Mockito.never()).add(any(StringRecord.class));
             var pending = org.mockito.ArgumentCaptor.forClass(TAiReport.class);
             verify(reportMapper).insert(pending.capture());
             assertThat(pending.getValue().getTotalScore()).isNull();
@@ -125,9 +141,14 @@ class AiScoringServiceQueueTests {
             assertThat(submission.getCurrentScore()).isNull();
             return;
         }
-        assertThat(queued.getStatus()).isEqualTo("running");
-        assertThat(queued.getStartTime()).isBeforeOrEqualTo(LocalDateTime.now());
-        verify(listOperations).leftPush(eq("ai:grading:tasks"), any(String.class));
+        // M03: 队列入队后状态应为 queued（绝不未执行即标记 running），startTime 待 Worker 领取租约后才设置
+        assertThat(queued.getStatus()).isEqualTo("queued");
+        assertThat(queued.getQueuedAt()).isBeforeOrEqualTo(LocalDateTime.now());
+        assertThat(queued.getStartTime()).isNull();
+        assertThat(queued.getStreamMessageId()).isEqualTo("1700000000000-0");
+        org.mockito.ArgumentCaptor<StringRecord> recordCaptor = org.mockito.ArgumentCaptor.forClass(StringRecord.class);
+        verify(streamOperations).add(recordCaptor.capture());
+        assertThat(recordCaptor.getValue().getStream()).isEqualTo("ai:grading:tasks:stream");
         org.mockito.ArgumentCaptor<TAiReport> reportCaptor = org.mockito.ArgumentCaptor.forClass(TAiReport.class);
         verify(reportMapper).insert(reportCaptor.capture());
         TAiReport partialReport = reportCaptor.getValue();
@@ -137,9 +158,8 @@ class AiScoringServiceQueueTests {
         assertThat(partialReport.getLlmStatus()).isEqualTo("pending");
         assertThat(partialReport.getTotalScore()).isNull();
 
-        org.mockito.ArgumentCaptor<String> payloadCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
-        verify(listOperations).leftPush(eq("ai:grading:tasks"), payloadCaptor.capture());
-        JsonNode payload = objectMapper.readTree(payloadCaptor.getValue());
+        Map<String, String> streamFields = recordCaptor.getValue().getValue();
+        JsonNode payload = objectMapper.readTree(streamFields.get("payload"));
         assertThat(payload.path("code_json").path("file_tree").toString()).doesNotContain("FOREIGN_RUBRIC", "VENDOR_MARKER");
         assertThat(payload.path("code_json").path("scoring_scope").path("files").toString()).contains("web/rubric.js", "vendor/Lib.java");
         assertThat(payload.path("code_json").path("scoring_scope").path("scope_id").asText()).isNotBlank();

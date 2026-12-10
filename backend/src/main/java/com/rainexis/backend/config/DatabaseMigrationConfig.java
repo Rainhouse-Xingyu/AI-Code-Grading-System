@@ -46,12 +46,26 @@ public class DatabaseMigrationConfig {
                 connection.getMetaData().getDatabaseProductName().toLowerCase().contains("mysql") ? connection.getCatalog() : connection.getSchema());
         Integer releaseIndex = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM information_schema.table_constraints WHERE LOWER(table_schema)=LOWER(?) AND LOWER(table_name)='t_assignment' AND LOWER(constraint_name)='uq_assignment_parent_class'", Integer.class, releaseSchema);
         if (releaseIndex == null || releaseIndex == 0) {
-            jdbcTemplate.execute("ALTER TABLE t_assignment ADD CONSTRAINT uq_assignment_parent_class UNIQUE (parent_assignment_id, class_name)");
+            try {
+                jdbcTemplate.execute("ALTER TABLE t_assignment ADD CONSTRAINT uq_assignment_parent_class UNIQUE (parent_assignment_id, class_name)");
+            } catch (Exception ex) {
+                String msg = String.valueOf(ex.getMessage()).toLowerCase();
+                if (!msg.contains("duplicate") && !msg.contains("already exists")) {
+                    throw ex;
+                }
+                log.info("Concurrent peer already created uq_assignment_parent_class; continuing startup safely");
+            }
         }
         ensureSemesterTables();
         ensureAiTaskColumns();
         ensureAiReportColumns();
-        normalizeFallbackTokenUsage();
+        widenModelNameColumns();
+        ensureAiCallUsageTable();
+        ensureM02WorkflowColumnsAndStageTable();
+        ensureM03ReliabilityColumnsAndDeadLetterTable();
+        ensureM04AccuracyAndCostColumns();
+        // M01-07: Do NOT unconditionally zero out fallback-local token usage on startup;
+        // real LLM tokens consumed before falling back must be preserved.
         removeLegacySuperAdmin();
         jdbcTemplate.update("""
                 INSERT INTO t_assignment_class (assignment_id, class_name)
@@ -133,16 +147,292 @@ public class DatabaseMigrationConfig {
         }
     }
 
-    /** 旧版本曾把确定性兜底的字符估算写成 Token；兜底没有调用模型，真实用量应为 0。 */
-    private void normalizeFallbackTokenUsage() {
-        int updated = jdbcTemplate.update("""
-                UPDATE t_ai_report
-                SET token_usage = 0
-                WHERE LOWER(COALESCE(model_name, '')) = 'fallback-local'
-                  AND COALESCE(token_usage, 0) <> 0
+    /** M01-07: Widen model_name columns to preserve real upstream model IDs (>50 chars). */
+    private void widenModelNameColumns() {
+        for (String table : List.of("t_ai_task", "t_ai_log", "t_ai_report")) {
+            try {
+                jdbcTemplate.execute("ALTER TABLE " + table + " MODIFY COLUMN model_name VARCHAR(128)");
+            } catch (Exception mysqlEx) {
+                try {
+                    jdbcTemplate.execute("ALTER TABLE " + table + " ALTER COLUMN model_name VARCHAR(128)");
+                } catch (Exception h2Ex) {
+                    log.debug("Skip widening {}.model_name: {}", table, h2Ex.getMessage());
+                }
+            }
+        }
+    }
+
+    /** M01-07: Persistent idempotent model-call usage ledger surviving report deletion/re-scoring. */
+    private void ensureAiCallUsageTable() {
+        jdbcTemplate.execute("""
+                CREATE TABLE IF NOT EXISTS t_ai_call_usage (
+                  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                  task_id BIGINT NOT NULL,
+                  submission_id BIGINT NOT NULL,
+                  assignment_id BIGINT NOT NULL,
+                  idempotency_key VARCHAR(128) NOT NULL,
+                  attempt_index INT NOT NULL DEFAULT 1,
+                  stage VARCHAR(32) NOT NULL DEFAULT 'source',
+                  provider VARCHAR(32) NOT NULL DEFAULT 'deepseek',
+                  requested_model VARCHAR(128),
+                  model_name VARCHAR(128),
+                  status VARCHAR(20) NOT NULL DEFAULT 'success',
+                  error_code VARCHAR(64),
+                  finish_reason VARCHAR(32),
+                  http_status INT,
+                  prompt_tokens INT,
+                  completion_tokens INT,
+                  total_tokens INT,
+                  reasoning_tokens INT,
+                  usage_source VARCHAR(20) NOT NULL DEFAULT 'unknown',
+                  latency_ms BIGINT DEFAULT 0,
+                  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                  UNIQUE (idempotency_key)
+                )
                 """);
-        if (updated > 0) {
-            log.info("Normalized token usage for {} deterministic fallback reports", updated);
+    }
+
+    /** M02: Additive stage persistence table and round/version tracking columns (idempotent, preserves all legacy data). */
+    private void ensureM02WorkflowColumnsAndStageTable() {
+        addColumnIfMissing("t_ai_task", "round_no", "INT DEFAULT 1");
+        addColumnIfMissing("t_ai_task", "retry_mode", "VARCHAR(32) DEFAULT 'full'");
+        addColumnIfMissing("t_ai_task", "target_stages", "VARCHAR(128)");
+        addColumnIfMissing("t_ai_task", "rubric_hash", "VARCHAR(64)");
+        addColumnIfMissing("t_ai_task", "source_hash", "VARCHAR(64)");
+        addColumnIfMissing("t_ai_task", "scope_id", "VARCHAR(128)");
+
+        addColumnIfMissing("t_ai_report", "round_no", "INT DEFAULT 1");
+        addColumnIfMissing("t_ai_report", "is_current", "TINYINT DEFAULT 0");
+        addColumnIfMissing("t_ai_report", "report_status", "VARCHAR(32)");
+        addColumnIfMissing("t_ai_report", "scope_id", "VARCHAR(128)");
+        addColumnIfMissing("t_ai_report", "rubric_hash", "VARCHAR(64)");
+        addColumnIfMissing("t_ai_report", "source_hash", "VARCHAR(64)");
+
+        for (String col : List.of("llm_status", "keyword_status", "ai_process_status")) {
+            try {
+                jdbcTemplate.execute("ALTER TABLE t_ai_report MODIFY COLUMN " + col + " VARCHAR(32)");
+            } catch (Exception mysqlEx) {
+                try {
+                    jdbcTemplate.execute("ALTER TABLE t_ai_report ALTER COLUMN " + col + " VARCHAR(32)");
+                } catch (Exception h2Ex) {
+                    log.debug("Skip widening t_ai_report.{}: {}", col, h2Ex.getMessage());
+                }
+            }
+        }
+
+        jdbcTemplate.execute("""
+                CREATE TABLE IF NOT EXISTS t_ai_stage_result (
+                  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                  task_id BIGINT NOT NULL,
+                  submission_id BIGINT NOT NULL,
+                  assignment_id BIGINT NOT NULL,
+                  round_no INT NOT NULL DEFAULT 1,
+                  stage VARCHAR(32) NOT NULL,
+                  status VARCHAR(32) NOT NULL DEFAULT 'pending',
+                  execution_id VARCHAR(64),
+                  model_name VARCHAR(128),
+                  error_code VARCHAR(64),
+                  error_message LONGTEXT,
+                  scope_id VARCHAR(128),
+                  rubric_hash VARCHAR(64),
+                  source_hash VARCHAR(64),
+                  score DECIMAL(5,2),
+                  token_usage INT DEFAULT 0,
+                  result_json LONGTEXT,
+                  started_at TIMESTAMP NULL,
+                  finished_at TIMESTAMP NULL,
+                  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                  UNIQUE (task_id, stage)
+                )
+                """);
+
+        // Mark current reports strictly from authoritative t_submission.current_report_id; never alter scores or invent stage statuses.
+        jdbcTemplate.update("""
+                UPDATE t_ai_report
+                SET is_current = 1
+                WHERE is_current = 0
+                  AND id IN (SELECT current_report_id FROM t_submission WHERE current_report_id IS NOT NULL)
+                """);
+    }
+
+    /** M03: Additive task lease/heartbeat/outbox columns, DB active-task uniqueness guard, and dead-letter table (idempotent). */
+    private void ensureM03ReliabilityColumnsAndDeadLetterTable() {
+        try {
+            jdbcTemplate.execute("ALTER TABLE t_ai_task MODIFY COLUMN status VARCHAR(32) DEFAULT 'pending'");
+        } catch (Exception mysqlEx) {
+            try {
+                jdbcTemplate.execute("ALTER TABLE t_ai_task ALTER COLUMN status VARCHAR(32)");
+            } catch (Exception h2Ex) {
+                log.debug("Skip widening t_ai_task.status: {}", h2Ex.getMessage());
+            }
+        }
+        addColumnIfMissing("t_ai_task", "queued_at", "TIMESTAMP NULL");
+        addColumnIfMissing("t_ai_task", "heartbeat_at", "TIMESTAMP NULL");
+        addColumnIfMissing("t_ai_task", "lease_expires_at", "TIMESTAMP NULL");
+        addColumnIfMissing("t_ai_task", "worker_id", "VARCHAR(128)");
+        addColumnIfMissing("t_ai_task", "execution_id", "VARCHAR(64)");
+        addColumnIfMissing("t_ai_task", "lease_version", "INT NOT NULL DEFAULT 0");
+        addColumnIfMissing("t_ai_task", "recovery_count", "INT NOT NULL DEFAULT 0");
+        addColumnIfMissing("t_ai_task", "stream_message_id", "VARCHAR(64)");
+        addColumnIfMissing("t_ai_task", "dispatch_status", "VARCHAR(32) NOT NULL DEFAULT 'not_dispatched'");
+        addColumnIfMissing("t_ai_task", "dispatch_started_at", "TIMESTAMP NULL");
+        addColumnIfMissing("t_ai_task", "current_phase", "VARCHAR(32)");
+        addColumnIfMissing("t_ai_task", "active_lock_key", "VARCHAR(128)");
+
+        ensureUniqueConstraint("t_ai_task", "uq_ai_task_active_lock", "active_lock_key");
+
+        jdbcTemplate.execute("""
+                CREATE TABLE IF NOT EXISTS t_ai_dead_letter (
+                  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                  task_id BIGINT NOT NULL,
+                  submission_id BIGINT NOT NULL,
+                  assignment_id BIGINT NOT NULL,
+                  round_no INT NOT NULL DEFAULT 1,
+                  execution_id VARCHAR(64),
+                  failure_stage VARCHAR(32) NOT NULL,
+                  error_type VARCHAR(64) NOT NULL,
+                  error_message VARCHAR(1000),
+                  retry_count INT NOT NULL DEFAULT 0,
+                  first_failed_at TIMESTAMP NOT NULL,
+                  last_failed_at TIMESTAMP NOT NULL,
+                  stage_result_ids VARCHAR(255),
+                  usage_record_ids VARCHAR(255),
+                  safe_to_retry TINYINT NOT NULL DEFAULT 1,
+                  status VARCHAR(32) NOT NULL DEFAULT 'open',
+                  resolution_note VARCHAR(500),
+                  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                  UNIQUE (task_id, execution_id, failure_stage)
+                )
+                """);
+        ensureIndexIfMissing("t_ai_task", "idx_ai_task_status_lease", "status, lease_expires_at");
+        ensureIndexIfMissing("t_ai_task", "idx_ai_task_status_dispatch", "status, dispatch_status");
+        ensureIndexIfMissing("t_ai_dead_letter", "idx_ai_dead_letter_status", "status, last_failed_at");
+        ensureIndexIfMissing("t_ai_dead_letter", "idx_ai_dead_letter_assignment", "assignment_id");
+        ensureIndexIfMissing("t_ai_dead_letter", "idx_ai_dead_letter_submission", "submission_id");
+        backfillActiveTaskLockKeysSafely();
+    }
+
+    /** M04: Additive cumulative execution anchor, Token breakdown columns (cache/non-reasoning/group), and stage column widening. */
+    private void ensureM04AccuracyAndCostColumns() {
+        addColumnIfMissing("t_ai_task", "first_started_at", "DATETIME NULL");
+        addColumnIfMissing("t_ai_call_usage", "cached_prompt_tokens", "INT NULL");
+        addColumnIfMissing("t_ai_call_usage", "cache_miss_tokens", "INT NULL");
+        addColumnIfMissing("t_ai_call_usage", "non_reasoning_tokens", "INT NULL");
+        addColumnIfMissing("t_ai_call_usage", "group_id", "VARCHAR(32)");
+        try {
+            jdbcTemplate.execute("ALTER TABLE t_ai_stage_result MODIFY COLUMN stage VARCHAR(64) NOT NULL");
+        } catch (Exception mysqlEx) {
+            try {
+                jdbcTemplate.execute("ALTER TABLE t_ai_stage_result ALTER COLUMN stage VARCHAR(64) NOT NULL");
+            } catch (Exception h2Ex) {
+                log.debug("Skip widening t_ai_stage_result.stage: {}", h2Ex.getMessage());
+            }
+        }
+        try {
+            jdbcTemplate.update("""
+                    UPDATE t_ai_task
+                    SET first_started_at = start_time
+                    WHERE first_started_at IS NULL AND start_time IS NOT NULL
+                    """);
+            jdbcTemplate.update("""
+                    UPDATE t_ai_call_usage
+                    SET non_reasoning_tokens = CASE
+                        WHEN completion_tokens >= COALESCE(reasoning_tokens, 0) THEN completion_tokens - COALESCE(reasoning_tokens, 0)
+                        ELSE 0
+                    END
+                    WHERE non_reasoning_tokens IS NULL AND completion_tokens IS NOT NULL
+                    """);
+        } catch (Exception ex) {
+            log.warn("Backfill M04 columns failed safely: {}", ex.getMessage());
+        }
+    }
+
+    /**
+     * M03-R1-07 #5/#6: 安全回填存量活动任务的 active_lock_key。
+     * - 同一 submission 仅有 1 条活动任务时自动回填 'sub:{submissionId}'；
+     * - 同一 submission 存在多条存量重复活动任务时，绝不静默跳过并任其并发调度：记录告警日志，保留 NULL 并由调度器阻断并发，供管理员只读诊断去重。
+     */
+    private void backfillActiveTaskLockKeysSafely() {
+        try {
+            List<java.util.Map<String, Object>> grouped = jdbcTemplate.queryForList("""
+                    SELECT submission_id, COUNT(*) AS cnt, MIN(id) AS single_id
+                    FROM t_ai_task
+                    WHERE status IN ('pending', 'queued', 'running', 'callback_pending')
+                      AND submission_id IS NOT NULL
+                    GROUP BY submission_id
+                    """);
+            int backfilled = 0;
+            int duplicateSubmissions = 0;
+            for (java.util.Map<String, Object> row : grouped) {
+                Object subObj = row.get("submission_id");
+                Object cntObj = row.get("cnt");
+                Object idObj = row.get("single_id");
+                if (!(subObj instanceof Number subNum) || !(cntObj instanceof Number cntNum) || !(idObj instanceof Number idNum)) {
+                    continue;
+                }
+                long submissionId = subNum.longValue();
+                long count = cntNum.longValue();
+                if (count == 1L) {
+                    int updated = jdbcTemplate.update("""
+                            UPDATE t_ai_task
+                            SET active_lock_key = ?
+                            WHERE id = ? AND active_lock_key IS NULL
+                            """, "sub:" + submissionId, idNum.longValue());
+                    if (updated > 0) backfilled++;
+                } else if (count > 1L) {
+                    duplicateSubmissions++;
+                    log.warn("M03 migration detected {} duplicate active tasks for submission_id={}; leaving active_lock_key NULL and blocking uncontrolled dispatch until admin deduplication via /api/v1/ai-tasks/diagnostics/stale",
+                            count, submissionId);
+                }
+            }
+            if (backfilled > 0 || duplicateSubmissions > 0) {
+                log.info("M03 active_lock_key backfill finished: backfilled={}, duplicateSubmissionsBlocked={}", backfilled, duplicateSubmissions);
+            }
+        } catch (Exception ex) {
+            log.warn("Skip M03 active_lock_key backfill: {}", ex.getMessage());
+        }
+    }
+
+    private void ensureIndexIfMissing(String table, String indexName, String columnList) {
+        try {
+            String currentSchema = jdbcTemplate.execute((ConnectionCallback<String>) connection -> {
+                String productName = connection.getMetaData().getDatabaseProductName().toLowerCase();
+                return (productName.contains("mysql") || productName.contains("mariadb"))
+                        ? connection.getCatalog() : connection.getSchema();
+            });
+            Integer exists = jdbcTemplate.queryForObject("""
+                    SELECT COUNT(*) FROM information_schema.statistics
+                    WHERE LOWER(table_schema)=LOWER(?) AND LOWER(table_name)=LOWER(?) AND LOWER(index_name)=LOWER(?)
+                    """, Integer.class, currentSchema, table, indexName);
+            if (exists != null && exists > 0) {
+                return;
+            }
+            jdbcTemplate.execute("CREATE INDEX " + indexName + " ON " + table + " (" + columnList + ")");
+        } catch (Exception ex) {
+            log.debug("Skip adding index {} on {}: {}", indexName, table, ex.getMessage());
+        }
+    }
+
+    private void ensureUniqueConstraint(String table, String constraintName, String columnList) {
+        try {
+            String currentSchema = jdbcTemplate.execute((ConnectionCallback<String>) connection -> {
+                String productName = connection.getMetaData().getDatabaseProductName().toLowerCase();
+                return (productName.contains("mysql") || productName.contains("mariadb"))
+                        ? connection.getCatalog() : connection.getSchema();
+            });
+            Integer exists = jdbcTemplate.queryForObject("""
+                    SELECT COUNT(*) FROM information_schema.table_constraints
+                    WHERE LOWER(table_schema)=LOWER(?) AND LOWER(table_name)=LOWER(?) AND LOWER(constraint_name)=LOWER(?)
+                    """, Integer.class, currentSchema, table, constraintName);
+            if (exists != null && exists > 0) {
+                return;
+            }
+            // In H2, unnamed UNIQUE (active_lock_key) from schema.sql may already exist with a generated name; try safely.
+            jdbcTemplate.execute("ALTER TABLE " + table + " ADD CONSTRAINT " + constraintName + " UNIQUE (" + columnList + ")");
+        } catch (Exception ex) {
+            log.debug("Skip adding unique constraint {} on {}: {}", constraintName, table, ex.getMessage());
         }
     }
 
@@ -245,6 +535,14 @@ public class DatabaseMigrationConfig {
         if (count != null && count > 0) {
             return;
         }
-        jdbcTemplate.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+        try {
+            jdbcTemplate.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+        } catch (Exception ex) {
+            String msg = String.valueOf(ex.getMessage()).toLowerCase();
+            if (!msg.contains("duplicate") && !msg.contains("already exists")) {
+                throw ex;
+            }
+            log.info("Concurrent peer already added column {}.{}; continuing startup safely", table, column);
+        }
     }
 }

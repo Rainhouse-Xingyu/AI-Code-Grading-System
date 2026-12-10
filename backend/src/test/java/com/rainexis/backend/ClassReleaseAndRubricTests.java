@@ -501,7 +501,8 @@ class ClassReleaseAndRubricTests {
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("data");
         assertThat(response.size()).isEqualTo(2);
         assertThat(response.get(1).path("pointScore").decimalValue()).isEqualByComparingTo("20");
-        assertThat(response.get(1).path("scoringMethod").asText()).isEqualTo("ai_only");
+        // M02-R1 需求变更：AI过程性应用评分改由教师人工完成，因此强制归类为 manual。
+        assertThat(response.get(1).path("scoringMethod").asText()).isEqualTo("manual");
         assertThat(json.readTree(response.get(1).path("scoreBandsJson").asText()).size()).isEqualTo(5);
         assertThat(items.selectCount(new LambdaQueryWrapper<TRubricTemplateItem>().eq(TRubricTemplateItem::getTemplateId, templateId))).isEqualTo(6);
     }
@@ -527,7 +528,14 @@ class ClassReleaseAndRubricTests {
         TAiTask done = scoring.handleCallback(task.getId(), "success", callback, null);
         assertThat(done.getStatus()).isEqualTo("success");
         TAiReport saved = reports.selectOne(new LambdaQueryWrapper<TAiReport>().eq(TAiReport::getTaskId, task.getId()));
-        assertThat(saved.getTotalScore()).isEqualByComparingTo("74"); // 50 + 8 + 16; rules never dilute semantic scores.
+        // M02-R1 需求变更：AI过程性应用与系统交互性均为人工评分项，自动部分得分 50+8=58，规则不稀释语义分；人工项待评时总分为 null 且状态为 pending_manual。
+        assertThat(saved.getLlmScore()).isEqualByComparingTo("58");
+        assertThat(saved.getAiProcessStatus()).isEqualTo("skipped");
+        assertThat(saved.getAiProcessScore()).isNull();
+        assertThat(saved.getTotalScore()).isNull();
+        // 空 file_tree 时 AST 证据会额外触发 review_required（优先级高于 pending_manual），同时 suggestion 中明确记录 manual_review_status=pending。
+        assertThat(saved.getReportStatus()).isIn("pending_manual", "review_required");
+        assertThat(json.readTree(saved.getSuggestion()).path("manual_review_status").asText()).isEqualTo("pending");
         assertThat(saved.getKeywordScore()).isNull();
         JsonNode rows = json.readTree(saved.getScoreDetailJson());
         assertThat(rows.get(0).path("score").decimalValue()).isEqualByComparingTo("50");
@@ -535,7 +543,10 @@ class ClassReleaseAndRubricTests {
         assertThat(rows.get(0).path("scoring_method").asText()).isEqualTo("ai_semantic");
         assertThat(rows.get(1).path("score").decimalValue()).isEqualByComparingTo("8");
         assertThat(rows.get(1).path("rule_score").isNull()).isTrue();
+        assertThat(rows.get(2).path("manual_review_required").asBoolean()).isTrue();
+        assertThat(rows.get(2).path("score").isNull()).isTrue();
         assertThat(rows.get(3).path("manual_review_required").asBoolean()).isTrue();
+        assertThat(rows.get(3).path("score").isNull()).isTrue();
     }
 
     @Test void evidenceFindsJavaVariablesWithoutRequiringOtherLanguagesOrAwardingPoints() throws Exception {

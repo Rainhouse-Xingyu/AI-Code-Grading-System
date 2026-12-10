@@ -46,8 +46,8 @@ public class RubricTemplateStructureService {
         item.setTargetLanguage("auto".equals(language) ? "" : language);
         String text = (item.getDimensionName() == null ? "" : item.getDimensionName()) + " " + (item.getPointName() == null ? "" : item.getPointName());
         item.setScoringMethod(RubricScoringPolicy.method(item.getScoringMethod(), text));
-        if ((text.contains("过程性应用") || text.toLowerCase().contains("ai过程")) && RubricScoringPolicy.SEMANTIC.equals(item.getScoringMethod())) {
-            item.setScoringMethod(RubricScoringPolicy.AI);
+        if (RubricScoringPolicy.isAiProcessText(text)) {
+            item.setScoringMethod(RubricScoringPolicy.MANUAL);
         }
         List<Map<String, Object>> bands = bands(item);
         for (Map<String, Object> band : bands) {

@@ -8,10 +8,12 @@ import com.rainexis.backend.common.BusinessException;
 import com.rainexis.backend.entity.TAiReport;
 import com.rainexis.backend.entity.TAssignment;
 import com.rainexis.backend.entity.TGradePublish;
+import com.rainexis.backend.entity.TRubric;
 import com.rainexis.backend.entity.TSubmission;
 import com.rainexis.backend.entity.TTeacherReview;
 import com.rainexis.backend.mapper.TAiReportMapper;
 import com.rainexis.backend.mapper.TGradePublishMapper;
+import com.rainexis.backend.mapper.TRubricMapper;
 import com.rainexis.backend.mapper.TSubmissionMapper;
 import com.rainexis.backend.mapper.TTeacherReviewMapper;
 import com.rainexis.backend.security.AuthContext;
@@ -21,11 +23,14 @@ import com.rainexis.backend.service.business.SemesterService;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
-import java.util.List;
-import java.util.Map;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -52,6 +57,8 @@ public class TeacherReviewApiController {
     private final ObjectMapper objectMapper;
     private final AccessControlService accessControlService;
     private final SemesterService semesterService;
+    @Autowired(required = false)
+    private TRubricMapper rubricMapper;
 
     public TeacherReviewApiController(TTeacherReviewMapper reviewMapper,
                                       TAiReportMapper reportMapper,
@@ -69,23 +76,45 @@ public class TeacherReviewApiController {
         this.semesterService = semesterService;
     }
 
-    /** 保存/更新教师复核结果 */
+    /** 保存/更新教师复核结果（M02-R1: 严格校验人工评分范围、禁止未完成人工项保存、后端重算最终总分） */
     @PutMapping("/{submissionId}")
     @Transactional
     public ApiResponse<TTeacherReview> save(@PathVariable Long submissionId, @RequestBody ReviewRequest request) {
         AuthContext.requireTeacher();
         accessControlService.requireTeacherSubmissionAccess(submissionId);
         TSubmission submission = lockSubmission(submissionId);
-        semesterService.requireActive(accessControlService.requireAssignmentAccess(submission.getAssignmentId()).getSemesterId());
+        TAssignment assignment = accessControlService.requireAssignmentAccess(submission.getAssignmentId());
+        semesterService.requireActive(assignment.getSemesterId());
         if ("published".equals(submission.getStatus()) || isPublished(submissionId)) {
             throw BusinessException.conflict("成绩已发布，需撤回后才能修改复核");
         }
         TAiReport report = reportForReview(submission);
         if (report == null) throw BusinessException.notFound("AI 报告不存在");
         TTeacherReview previous = latestReview(submissionId);
-        BigDecimal finalScore = request.finalScore() == null ? scoreFromModifiedJson(request.modifiedJson(), report.getTotalScore()) : request.finalScore();
-        return ApiResponse.ok(persistReview(submission, report, normalizeScore(finalScore), request.finalComment(),
-                request.modifiedJson(), finalMarkdown(request.modifiedMarkdown(),
+        String normalizedModifiedJson = request.modifiedJson();
+        BigDecimal finalScore;
+        boolean hasNonEmptyModifiedRows = hasNonEmptyJsonArray(request.modifiedJson());
+        if (hasNonEmptyModifiedRows) {
+            ValidatedScores validated = validateAndRecalculateModifiedScores(assignment, report, request.modifiedJson());
+            finalScore = normalizeScore(validated.recalculatedTotal());
+            normalizedModifiedJson = validated.normalizedJson();
+        } else {
+            String baseScores = report.getScoreDetailJson() == null || report.getScoreDetailJson().isBlank()
+                    ? report.getScoreJson() : report.getScoreDetailJson();
+            try {
+                if (hasPendingManualScores(assignment, report, baseScores)) {
+                    throw BusinessException.badRequest("存在未完成的人工评分项，请逐项填写人工评分后再保存");
+                }
+            } catch (BusinessException ex) {
+                throw ex;
+            } catch (Exception ex) {
+                throw BusinessException.badRequest("评分明细或评分标准格式异常");
+            }
+            finalScore = normalizeScore(request.finalScore() == null ? report.getTotalScore() : request.finalScore());
+            normalizedModifiedJson = (request.modifiedJson() != null && !request.modifiedJson().isBlank()) ? request.modifiedJson() : baseScores;
+        }
+        return ApiResponse.ok(persistReview(submission, report, finalScore, request.finalComment(),
+                normalizedModifiedJson, finalMarkdown(request.modifiedMarkdown(),
                         previous == null ? null : previous.getModifiedMarkdown(), report.getReportMarkdown())));
     }
 
@@ -118,6 +147,7 @@ public class TeacherReviewApiController {
             if (!Boolean.TRUE.equals(submission.getCurrent())) reason = "历史版本，不能批量复核";
             else if ("published".equals(submission.getStatus()) || isPublished(submission.getId())) reason = "成绩已发布";
             else if ("reviewed".equals(submission.getStatus()) || latestReview(submission.getId()) != null) reason = "已有教师复核，保留原结果";
+            else if ("pending_manual".equals(submission.getStatus())) reason = "存在待人工评分项，请先完成手动评分";
             else if (!"scored".equals(submission.getStatus())) reason = "尚未完成评分";
             if (reason != null) {
                 skipped.add(new BatchSkippedItem(submission.getId(), reason));
@@ -126,6 +156,18 @@ public class TeacherReviewApiController {
             TAiReport report = reportForReview(submission);
             if (report == null) {
                 skipped.add(new BatchSkippedItem(submission.getId(), "评分报告不存在"));
+                continue;
+            }
+            boolean isManualReport = "manual".equals(report.getModelName());
+            boolean llmBlocked = report.getLlmStatus() != null && !"success".equals(report.getLlmStatus()) && !"skipped".equals(report.getLlmStatus()) && !isManualReport;
+            boolean aiProcessBlocked = report.getAiProcessStatus() != null && !"success".equals(report.getAiProcessStatus()) && !"skipped".equals(report.getAiProcessStatus()) && !isManualReport;
+            boolean reviewFlagged = "review_required".equals(report.getKeywordStatus()) || "review_required".equals(report.getReportStatus());
+            if ("fallback-local".equalsIgnoreCase(report.getModelName()) || llmBlocked || aiProcessBlocked) {
+                skipped.add(new BatchSkippedItem(submission.getId(), "模型评分未完成或为兜底结果，禁止批量采用"));
+                continue;
+            }
+            if (reviewFlagged && !isManualReport) {
+                skipped.add(new BatchSkippedItem(submission.getId(), "存在 AST 证据或评分范围待复核风险，请人工复核"));
                 continue;
             }
             String scores = report.getScoreDetailJson() == null || report.getScoreDetailJson().isBlank()
@@ -190,20 +232,157 @@ public class TeacherReviewApiController {
         List<Map<String, Object>> rows = scores == null || scores.isBlank() ? List.of()
                 : objectMapper.readValue(scores, new TypeReference<>() {});
         if ("manual".equals(report.getModelName())) return false;
-        Set<String> required = new HashSet<>();
+        Set<String> required = new LinkedHashSet<>();
         for (Map<String, Object> row : rows) {
-            if (RubricScoringPolicy.MANUAL.equals(RubricScoringPolicy.method(row))) required.add(String.valueOf(row.get("name")));
+            if (RubricScoringPolicy.MANUAL.equals(RubricScoringPolicy.method(row))) required.add(String.valueOf(row.get("name")).trim());
         }
-        if (assignment.getNormalizedRubricJson() != null && !assignment.getNormalizedRubricJson().isBlank()) {
-            Map<String, Object> rubric = objectMapper.readValue(assignment.getNormalizedRubricJson(), new TypeReference<>() {});
-            List<Map<String, Object>> dimensions = objectMapper.convertValue(rubric.getOrDefault("dimensions", List.of()), new TypeReference<>() {});
-            for (Map<String, Object> dimension : dimensions) {
-                if (RubricScoringPolicy.MANUAL.equals(RubricScoringPolicy.method(dimension))) required.add(String.valueOf(dimension.get("name")));
+        for (Map<String, Object> dimension : authoritativeRubricDimensions(assignment)) {
+            if (RubricScoringPolicy.MANUAL.equals(RubricScoringPolicy.method(dimension))) {
+                required.add(String.valueOf(dimension.get("name")).trim());
             }
         }
-        return required.stream().anyMatch(name -> rows.stream().noneMatch(row -> name.equals(String.valueOf(row.get("name")))
-                && "completed".equals(row.get("manual_review_status"))));
+        return required.stream().anyMatch(name -> rows.stream().noneMatch(row -> name.equals(String.valueOf(row.get("name")).trim())
+                && "completed".equals(row.get("manual_review_status"))
+                && row.get("score") != null
+                && !row.get("score").toString().isBlank()));
     }
+
+    private List<Map<String, Object>> authoritativeRubricDimensions(TAssignment assignment) {
+        String rubricJson = assignment == null ? null : assignment.getNormalizedRubricJson();
+        if ((rubricJson == null || rubricJson.isBlank()) && rubricMapper != null && assignment != null && assignment.getId() != null) {
+            TRubric active = rubricMapper.selectOne(new LambdaQueryWrapper<TRubric>()
+                    .eq(TRubric::getAssignmentId, assignment.getId())
+                    .eq(TRubric::getIsActive, (byte) 1)
+                    .orderByDesc(TRubric::getRubricVersion)
+                    .last("limit 1"));
+            if (active != null) {
+                rubricJson = active.getRubricJson();
+            }
+        }
+        if (rubricJson == null || rubricJson.isBlank()) {
+            return List.of();
+        }
+        try {
+            Map<String, Object> rubric = objectMapper.readValue(rubricJson, new TypeReference<>() {});
+            return objectMapper.convertValue(rubric.getOrDefault("dimensions", List.of()), new TypeReference<>() {});
+        } catch (Exception ignored) {
+            return List.of();
+        }
+    }
+
+    private ValidatedScores validateAndRecalculateModifiedScores(TAssignment assignment, TAiReport report, String modifiedJson) {
+        List<Map<String, Object>> items;
+        try {
+            items = objectMapper.readValue(modifiedJson, new TypeReference<>() {});
+        } catch (Exception ex) {
+            throw BusinessException.badRequest("复核分项 JSON 格式无效");
+        }
+        if (items == null || items.isEmpty()) {
+            throw BusinessException.badRequest("复核分项不能为空");
+        }
+        Map<String, BigDecimal> maxByName = new LinkedHashMap<>();
+        Set<String> requiredManualNames = new LinkedHashSet<>();
+        for (Map<String, Object> dim : authoritativeRubricDimensions(assignment)) {
+            String name = String.valueOf(dim.getOrDefault("name", "")).trim();
+            if (name.isBlank()) continue;
+            BigDecimal max = parseOptionalDecimal(dim.getOrDefault("max_score", dim.get("weight")));
+            if (max != null) maxByName.put(name, max);
+            if (RubricScoringPolicy.MANUAL.equals(RubricScoringPolicy.method(dim))) {
+                requiredManualNames.add(name);
+            }
+        }
+        // Supplement from current report detail if assignment rubric was absent
+        String reportDetail = report.getScoreDetailJson() == null || report.getScoreDetailJson().isBlank()
+                ? report.getScoreJson() : report.getScoreDetailJson();
+        if (reportDetail != null && !reportDetail.isBlank()) {
+            try {
+                List<Map<String, Object>> reportRows = objectMapper.readValue(reportDetail, new TypeReference<>() {});
+                for (Map<String, Object> row : reportRows) {
+                    String name = String.valueOf(row.getOrDefault("name", "")).trim();
+                    if (name.isBlank()) continue;
+                    maxByName.putIfAbsent(name, parseOptionalDecimal(row.getOrDefault("max_score", row.get("weight"))));
+                    if (RubricScoringPolicy.MANUAL.equals(RubricScoringPolicy.method(row))) {
+                        requiredManualNames.add(name);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        List<Map<String, Object>> normalizedRows = new ArrayList<>();
+        Set<String> scoredNames = new HashSet<>();
+        BigDecimal sum = BigDecimal.ZERO;
+        for (Map<String, Object> raw : items) {
+            Map<String, Object> row = new LinkedHashMap<>(raw);
+            String name = String.valueOf(row.getOrDefault("name", "")).trim();
+            String label = name.isBlank() ? "未命名维度" : name;
+            Object scoreValue = row.get("score");
+            if (scoreValue == null || scoreValue instanceof Boolean || scoreValue.toString().isBlank()) {
+                throw BusinessException.badRequest("维度 [" + label + "] 缺少合法分值（未评分项不能留空）");
+            }
+            BigDecimal score;
+            try {
+                score = new BigDecimal(scoreValue.toString().trim());
+            } catch (NumberFormatException ex) {
+                throw BusinessException.badRequest("维度 [" + label + "] 分值必须是合法数字");
+            }
+            if (score.compareTo(BigDecimal.ZERO) < 0) {
+                throw BusinessException.badRequest("维度 [" + label + "] 评分不能为负数");
+            }
+            BigDecimal maxScore = maxByName.get(name);
+            if (maxScore == null) {
+                maxScore = parseOptionalDecimal(row.getOrDefault("max_score", row.get("weight")));
+            }
+            if (maxScore != null && score.compareTo(maxScore.add(SCORE_TOLERANCE)) > 0) {
+                throw BusinessException.badRequest("维度 [" + label + "] 评分 " + score + " 超出满分 " + maxScore);
+            }
+            BigDecimal quantized = score.setScale(2, RoundingMode.HALF_UP);
+            row.put("score", quantized);
+            if (maxScore != null) {
+                row.put("max_score", maxScore.setScale(2, RoundingMode.HALF_UP));
+            }
+            boolean isManual = requiredManualNames.contains(name) || RubricScoringPolicy.MANUAL.equals(RubricScoringPolicy.method(row));
+            if (isManual) {
+                row.put("scoring_method", RubricScoringPolicy.MANUAL);
+                row.put("manual_review_required", true);
+                row.put("manual_review_status", "completed");
+            }
+            if (!name.isBlank()) {
+                scoredNames.add(name);
+            }
+            sum = sum.add(quantized);
+            normalizedRows.add(row);
+        }
+        List<String> missingManual = requiredManualNames.stream().filter(name -> !scoredNames.contains(name)).toList();
+        if (!missingManual.isEmpty()) {
+            throw BusinessException.badRequest("存在未完成的人工评分项: " + String.join("、", missingManual));
+        }
+        try {
+            return new ValidatedScores(sum.setScale(2, RoundingMode.HALF_UP), objectMapper.writeValueAsString(normalizedRows));
+        } catch (Exception ex) {
+            throw new BusinessException(500, "复核分项序列化失败: " + ex.getMessage());
+        }
+    }
+
+    private boolean hasNonEmptyJsonArray(String json) {
+        if (json == null || json.isBlank()) return false;
+        try {
+            List<?> list = objectMapper.readValue(json, new TypeReference<>() {});
+            return list != null && !list.isEmpty();
+        } catch (Exception ex) {
+            return true; // Let validateAndRecalculateModifiedScores report malformed JSON explicitly
+        }
+    }
+
+    private BigDecimal parseOptionalDecimal(Object value) {
+        if (value == null || value instanceof Boolean || value.toString().isBlank()) return null;
+        try {
+            return new BigDecimal(value.toString().trim());
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private record ValidatedScores(BigDecimal recalculatedTotal, String normalizedJson) {}
 
     /** 获取教师对某提交的最新复核记录 */
     @GetMapping("/{submissionId}")
@@ -235,7 +414,8 @@ public class TeacherReviewApiController {
         }
         TAiReport report = reportMapper.selectOne(new LambdaQueryWrapper<TAiReport>()
                 .eq(TAiReport::getSubmissionId, submission.getId())
-                .orderByDesc(TAiReport::getCreatedAt)
+                .orderByDesc(TAiReport::getCurrent)
+                .orderByDesc(TAiReport::getRoundNo)
                 .orderByDesc(TAiReport::getId)
                 .last("limit 1"));
         return report;
@@ -256,9 +436,20 @@ public class TeacherReviewApiController {
         try {
             List<Map<String, Object>> items = objectMapper.readValue(modifiedJson, new TypeReference<>() {
             });
-            return items.stream()
-                    .map(item -> new BigDecimal(item.getOrDefault("score", "0").toString()))
-                    .reduce(BigDecimal.ZERO, BigDecimal::add);
+            if (items == null || items.isEmpty()) {
+                return fallback;
+            }
+            BigDecimal sum = BigDecimal.ZERO;
+            for (Map<String, Object> item : items) {
+                Object scoreValue = item.get("score");
+                if (scoreValue == null || scoreValue instanceof Boolean || scoreValue.toString().isBlank()) {
+                    throw BusinessException.badRequest("复核分项缺少合法分值");
+                }
+                sum = sum.add(new BigDecimal(scoreValue.toString().trim()));
+            }
+            return sum;
+        } catch (BusinessException ex) {
+            throw ex;
         } catch (Exception ex) {
             return fallback;
         }

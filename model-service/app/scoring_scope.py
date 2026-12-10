@@ -10,6 +10,8 @@ from pathlib import PurePosixPath
 import re
 
 VERSION = "scope-v1"
+SCOPE_ID_VERSION = "scope-id-v2"
+LEGACY_SCOPE_ID_VERSION = "scope-id-v1"
 LANGUAGES = {"java", "javascript", "python", "c", "cpp"}
 EXTENSIONS = {".java": "java", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".py": "python", ".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp", ".hpp": "cpp"}
 DEPENDENCIES = {"node_modules", "vendor", "third_party", "third-party", "libs", "lib", ".m2", ".gradle", ".venv", "venv", "site-packages", "bower_components"}
@@ -70,6 +72,106 @@ def scope_markdown(scope):
     return "\n".join(lines)
 
 
+def normalize_posix_path(path):
+    return str(path or "").replace("\\", "/")
+
+
+def sha256_utf8(text):
+    return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()
+
+
+def canonical_scope_payload(scope, scoring_files):
+    """Build deterministic cross-language payload for scope-id-v2 SHA-256."""
+    files = []
+    for item in scope.get("files") or []:
+        if not isinstance(item, dict):
+            continue
+        files.append({
+            "language": str(item.get("language") or ""),
+            "path": normalize_posix_path(item.get("path")),
+            "reason": str(item.get("reason") or ""),
+            "role": str(item.get("role") or ""),
+        })
+    files.sort(key=lambda x: (x["path"], x["role"], x["language"], x["reason"]))
+
+    dim_scopes = []
+    for item in scope.get("dimension_scopes") or []:
+        if not isinstance(item, dict):
+            continue
+        s_files = sorted(set(normalize_posix_path(p) for p in (item.get("scoring_files") or []) if str(p or "").strip()))
+        t_langs = sorted(set(language(l) for l in (item.get("target_languages") or []) if str(l or "").strip()))
+        dim_scopes.append({
+            "name": str(item.get("name") or ""),
+            "reason": str(item.get("reason") or ""),
+            "review_required": bool(item.get("review_required")),
+            "scoring_files": s_files,
+            "target_languages": t_langs,
+        })
+    dim_scopes.sort(key=lambda x: (x["name"], x["reason"], ",".join(x["scoring_files"]), ",".join(x["target_languages"])))
+
+    file_hashes = []
+    for item in scoring_files or []:
+        if not isinstance(item, dict):
+            continue
+        file_hashes.append({
+            "path": normalize_posix_path(item.get("path")),
+            "sha256": sha256_utf8(item.get("content", "")),
+        })
+    file_hashes.sort(key=lambda x: (x["path"], x["sha256"]))
+
+    targets = sorted(set(language(l) for l in (scope.get("target_languages") or []) if str(l or "").strip()))
+    return {
+        "dimension_scopes": dim_scopes,
+        "files": files,
+        "requested_language": str(scope.get("requested_language") or ""),
+        "resolution": str(scope.get("resolution") or ""),
+        "review_required": bool(scope.get("review_required")),
+        "scoring_file_hashes": file_hashes,
+        "target_languages": targets,
+        "version": str(scope.get("version") or VERSION),
+    }
+
+
+def compute_scope_id(scope, scoring_files):
+    payload = canonical_scope_payload(scope, scoring_files)
+    canonical_json = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+
+def compute_legacy_scope_id(scope, scoring_files):
+    legacy_scope = {
+        k: v for k, v in scope.items()
+        if k not in ("scope_id", "scope_id_version", "report_markdown")
+    }
+    return hashlib.sha256(
+        json.dumps(legacy_scope, sort_keys=True).encode("utf-8")
+        + "".join(sha256_utf8(item.get("content", "")) for item in (scoring_files or [])).encode("utf-8")
+    ).hexdigest()
+
+
+def scope_ids_compatible(expected_scope, actual_scope, scoring_files=None):
+    """Compare two scoring_scope dicts with backward compatibility for legacy scope-id-v1."""
+    if not isinstance(expected_scope, dict) or not isinstance(actual_scope, dict):
+        return False
+    expected_id = str(expected_scope.get("scope_id") or "").strip()
+    actual_id = str(actual_scope.get("scope_id") or "").strip()
+    if not expected_id or not actual_id:
+        return False
+    if expected_id == actual_id:
+        return True
+    expected_ver = str(expected_scope.get("scope_id_version") or LEGACY_SCOPE_ID_VERSION)
+    actual_ver = str(actual_scope.get("scope_id_version") or LEGACY_SCOPE_ID_VERSION)
+    if expected_ver == SCOPE_ID_VERSION and actual_ver == SCOPE_ID_VERSION:
+        return False
+    # One side is legacy v1: allow match if canonical v2 hash or legacy Python hash matches.
+    if scoring_files is not None:
+        if expected_ver != SCOPE_ID_VERSION and actual_ver == SCOPE_ID_VERSION:
+            return expected_id == compute_legacy_scope_id(actual_scope, scoring_files)
+        if actual_ver != SCOPE_ID_VERSION and expected_ver == SCOPE_ID_VERSION:
+            return actual_id == compute_legacy_scope_id(expected_scope, scoring_files)
+    return False
+
+
 def ensure_scope(code_json, rubric_json):
     code = deepcopy(code_json)
     manifest = code.get("scoring_scope")
@@ -85,6 +187,8 @@ def ensure_scope(code_json, rubric_json):
         if missing:
             manifest["review_required"] = True
             manifest["review_reason"] = "评分清单中的源码缺失: " + ", ".join(sorted(missing))
+        if "dependency_graph" in code:
+            code["dependency_graph"] = filter_dependency_graph(code.get("dependency_graph"), manifest, scoring_paths=approved)
         _filter_security_scan(code)
         return code
     config = rubric_json.get("scoring_scope") or {}
@@ -154,11 +258,13 @@ def ensure_scope(code_json, rubric_json):
         reason = "duplicate_dimension_name" if sum(item["name"] == dimension["name"] for item in dimensions) > 1 else "ambiguous_target_language" if not targets else "dimension_language_conflict" if conflict else "no_eligible_source_files" if not paths else "ready"
         dimension_scopes.append({"name": dimension["name"], "target_languages": langs, "scoring_files": paths, "review_required": reason != "ready", "reason": reason})
     scope = {"version": VERSION, "requested_language": requested, "target_languages": targets, "resolution": resolution, "files": inventory, "dimension_scopes": dimension_scopes, "review_required": bool(dimensions) and (not targets or any(item["review_required"] for item in dimension_scopes))}
-    scope["scope_id"] = hashlib.sha256(json.dumps(scope, sort_keys=True).encode() + "".join(hashlib.sha256(str(item.get("content", "")).encode()).hexdigest() for item in scoring).encode()).hexdigest()
+    scope["scope_id_version"] = SCOPE_ID_VERSION
+    scope["scope_id"] = compute_scope_id(scope, scoring)
     scope["report_markdown"] = scope_markdown(scope)
     code.update(scoring_scope=scope, file_tree=scoring, total_files=len(scoring), total_lines=sum(len(str(item.get("content", "")).splitlines()) for item in scoring), declared_language=requested,
                 language=targets[0] if len(targets) == 1 else "mixed", structure_summary="\n".join(item["path"] + " [" + item["language"] + "]" for item in scoring),
-                auxiliary_context=[item for item in inventory if item["role"] == "context"], dependency_graph={"scope_note": "仅正式评分文件，外部依赖不作为知识点证据"})
+                auxiliary_context=[item for item in inventory if item["role"] == "context"],
+                dependency_graph=filter_dependency_graph(code.get("dependency_graph"), scope))
     _filter_security_scan(code)
     code.pop("rule_evidence", None)
     return code
@@ -176,10 +282,114 @@ def for_dimensions(code_json, dimensions):
     scope["files"] = [{**item, "role": "context", "reason": "outside_target_language"} if item["role"] == "scoring" and item["path"] not in paths else item for item in scope["files"]]
     scope["report_markdown"] = scope_markdown(scope)
     code.pop("ai_process", None)
-    code["dependency_graph"] = {"nodes": [item for item in code.get("dependency_graph", {}).get("nodes", []) if item.get("path") in paths or item.get("id") in paths], "edges": []}
+    code["dependency_graph"] = filter_dependency_graph(code.get("dependency_graph"), scope, scoring_paths=paths)
     _filter_security_scan(code)
     code.pop("rule_evidence", None)
     return code
+
+
+def filter_dependency_graph(raw_graph, scope, scoring_paths=None):
+    graph = raw_graph if isinstance(raw_graph, dict) else {}
+    files = scope.get("files") or [] if isinstance(scope, dict) else []
+    paths = set(scoring_paths) if scoring_paths is not None else {item["path"] for item in files if item.get("role") == "scoring"}
+    context_paths = {item["path"] for item in files if item.get("role") == "context"} - paths
+    excluded_paths = {item["path"] for item in files if item.get("role") == "excluded"} - paths
+
+    nodes = [
+        deepcopy(item)
+        for item in (graph.get("nodes") or [])
+        if isinstance(item, dict) and (item.get("path") in paths or item.get("id") in paths)
+    ]
+
+    edges = []
+    edge_index_by_key = {}
+    auxiliary_references = []
+    seen_aux = set()
+
+    for raw_edge in graph.get("edges") or []:
+        if not isinstance(raw_edge, dict):
+            continue
+        src = str(raw_edge.get("from") or raw_edge.get("source") or "").replace("\\", "/")
+        dst = str(raw_edge.get("to") or raw_edge.get("target") or "").replace("\\", "/")
+        edge_type = str(raw_edge.get("type") or "reference")
+        if src not in paths or not dst:
+            continue
+        if dst in paths:
+            key = (src, dst, edge_type)
+            if key not in edge_index_by_key:
+                edge = {"from": src, "to": dst, "type": edge_type, "target_role": "scoring"}
+                if raw_edge.get("detail"):
+                    edge["detail"] = raw_edge["detail"]
+                edge_index_by_key[key] = len(edges)
+                edges.append(edge)
+            elif raw_edge.get("detail") and not edges[edge_index_by_key[key]].get("detail"):
+                edges[edge_index_by_key[key]]["detail"] = raw_edge["detail"]
+        elif dst in context_paths and dst not in excluded_paths:
+            aux_key = (src, dst, edge_type)
+            if aux_key not in seen_aux:
+                seen_aux.add(aux_key)
+                auxiliary_references.append({"from": src, "to": dst, "type": edge_type, "target_role": "context"})
+
+    dependencies = []
+    seen_deps = set()
+    for raw_dep in graph.get("dependencies") or []:
+        if not isinstance(raw_dep, dict):
+            continue
+        src = str(raw_dep.get("from_file") or "").replace("\\", "/")
+        dst_file = str(raw_dep.get("to_file") or "").replace("\\", "/") if raw_dep.get("to_file") else ""
+        dep_type = str(raw_dep.get("type") or "reference")
+        if src not in paths or not dst_file:
+            continue
+        if dst_file in paths:
+            dep_key = (src, dst_file, dep_type, str(raw_dep.get("detail") or ""))
+            if dep_key not in seen_deps:
+                seen_deps.add(dep_key)
+                dependencies.append({
+                    "from_file": src,
+                    "from_class": str(raw_dep.get("from_class") or ""),
+                    "to_file": dst_file,
+                    "to_class": str(raw_dep.get("to_class") or ""),
+                    "type": dep_type,
+                    "detail": str(raw_dep.get("detail") or ""),
+                    "target_role": "scoring",
+                })
+                edge_key = (src, dst_file, dep_type)
+                if edge_key not in edge_index_by_key:
+                    edge = {"from": src, "to": dst_file, "type": dep_type, "target_role": "scoring"}
+                    if raw_dep.get("detail"):
+                        edge["detail"] = str(raw_dep.get("detail"))
+                    edge_index_by_key[edge_key] = len(edges)
+                    edges.append(edge)
+                elif raw_dep.get("detail") and not edges[edge_index_by_key[edge_key]].get("detail"):
+                    edges[edge_index_by_key[edge_key]]["detail"] = str(raw_dep.get("detail"))
+        elif dst_file in context_paths and dst_file not in excluded_paths:
+            aux_key = (src, dst_file, dep_type)
+            if aux_key not in seen_aux:
+                seen_aux.add(aux_key)
+                auxiliary_references.append({"from": src, "to": dst_file, "type": dep_type, "target_role": "context"})
+
+    for raw_aux in graph.get("auxiliary_references") or []:
+        if not isinstance(raw_aux, dict):
+            continue
+        src = str(raw_aux.get("from") or raw_aux.get("source") or "").replace("\\", "/")
+        dst = str(raw_aux.get("to") or raw_aux.get("target") or "").replace("\\", "/")
+        aux_type = str(raw_aux.get("type") or "reference")
+        if src in paths and dst in context_paths and dst not in excluded_paths:
+            aux_key = (src, dst, aux_type)
+            if aux_key not in seen_aux:
+                seen_aux.add(aux_key)
+                auxiliary_references.append({"from": src, "to": dst, "type": aux_type, "target_role": "context"})
+
+    filtered = {
+        "nodes": nodes,
+        "edges": edges,
+        "scope_note": "仅保留评分范围内的文件节点与跨文件依赖边，外部依赖与非目标语言代码不作为知识点证据",
+    }
+    if dependencies:
+        filtered["dependencies"] = dependencies
+    if auxiliary_references:
+        filtered["auxiliary_references"] = auxiliary_references
+    return filtered
 
 
 def review_result(code_json, reason, model_source="review_required"):

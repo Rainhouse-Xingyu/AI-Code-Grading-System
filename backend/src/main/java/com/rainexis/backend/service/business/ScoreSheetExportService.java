@@ -278,9 +278,18 @@ public class ScoreSheetExportService {
     }
 
     private TAiReport latestReport(Long submissionId) {
+        TSubmission submission = submissionMapper.selectById(submissionId);
+        if (submission != null && submission.getCurrentReportId() != null) {
+            TAiReport current = reportMapper.selectById(submission.getCurrentReportId());
+            if (current != null && submissionId.equals(current.getSubmissionId())) {
+                return current;
+            }
+        }
         return reportMapper.selectOne(new LambdaQueryWrapper<TAiReport>()
                 .eq(TAiReport::getSubmissionId, submissionId)
-                .orderByDesc(TAiReport::getCreatedAt)
+                .orderByDesc(TAiReport::getCurrent)
+                .orderByDesc(TAiReport::getRoundNo)
+                .orderByDesc(TAiReport::getId)
                 .last("limit 1"));
     }
 

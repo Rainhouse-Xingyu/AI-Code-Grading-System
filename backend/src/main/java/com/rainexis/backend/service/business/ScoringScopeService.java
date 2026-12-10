@@ -10,6 +10,8 @@ import java.util.regex.Pattern;
 public final class ScoringScopeService {
     private ScoringScopeService() {}
     public static final String VERSION = "scope-v1";
+    public static final String SCOPE_ID_VERSION = "scope-id-v2";
+    public static final String LEGACY_SCOPE_ID_VERSION = "scope-id-v1";
     public static final Set<String> LANGUAGES = Set.of("java", "javascript", "python", "c", "cpp");
     private static final Set<String> DEPENDENCIES = Set.of("node_modules", "vendor", "third_party", "third-party", "libs", "lib", ".m2", ".gradle", ".venv", "venv", "site-packages", "bower_components");
     private static final Set<String> OUTPUTS = Set.of("target", "build", "dist", "out", "bin", "coverage", "generated", "generated-sources", "__pycache__", ".next", ".nuxt");
@@ -122,7 +124,8 @@ public final class ScoringScopeService {
         Map<String, Object> scope = new LinkedHashMap<>();
         scope.put("version", VERSION); scope.put("requested_language", requested); scope.put("target_languages", resolved); scope.put("resolution", resolution);
         scope.put("review_required", review); scope.put("dimension_scopes", dimensionScopes); scope.put("files", inventory);
-        scope.put("scope_id", hash(stableJson(scope) + scoring.stream().map(f -> hash(text(f.get("content")))).toList()));
+        scope.put("scope_id_version", SCOPE_ID_VERSION);
+        scope.put("scope_id", computeScopeId(scope, scoring));
         scope.put("report_markdown", markdown(scope));
         Map<String, Object> result = new LinkedHashMap<>(original);
         result.put("scoring_scope", scope); result.put("file_tree", scoring); result.put("total_files", scoring.size());
@@ -131,8 +134,7 @@ public final class ScoringScopeService {
         result.put("structure_summary", scoring.stream().map(f -> text(f.get("path")) + " [" + f.get("language") + "]").reduce("", (a, b) -> a + b + "\n"));
         result.put("auxiliary_context", inventory.stream().filter(f -> "context".equals(f.get("role"))).toList());
         Set<String> paths = new HashSet<>(scoring.stream().map(f -> text(f.get("path"))).toList());
-        Map<String, Object> graph = map(original.get("dependency_graph"));
-        result.put("dependency_graph", Map.of("nodes", maps(graph.get("nodes")).stream().filter(n -> paths.contains(text(n.getOrDefault("path", n.get("id"))))).toList(), "edges", List.of(), "scope_note", "仅正式评分文件，外部依赖不作为知识点证据"));
+        result.put("dependency_graph", filterDependencyGraph(map(original.get("dependency_graph")), inventory, paths));
         filterSecurityScan(result, paths);
         result.remove("rule_evidence");
         return result;
@@ -158,10 +160,261 @@ public final class ScoringScopeService {
         scope.put("files", inventory); scope.put("dimension_scopes", bindings); scope.put("report_markdown", markdown(scope));
         result.put("scoring_scope", scope); result.put("file_tree", files); result.put("total_files", files.size());
         result.put("structure_summary", files.stream().map(f -> text(f.get("path"))).reduce("", (a,b) -> a + b + "\n"));
-        result.put("dependency_graph", Map.of("nodes", maps(map(original.get("dependency_graph")).get("nodes")).stream().filter(n -> paths.contains(text(n.getOrDefault("path", n.get("id"))))).toList(), "edges", List.of()));
+        result.put("dependency_graph", filterDependencyGraph(map(original.get("dependency_graph")), inventory, paths));
         result.remove("ai_process");
         filterSecurityScan(result, paths);
         result.remove("rule_evidence"); return result;
+    }
+
+    public static Map<String, Object> filterDependencyGraph(Map<String, Object> rawGraph, List<Map<String, Object>> inventory, Set<String> scoringPaths) {
+        Set<String> contextPaths = new HashSet<>();
+        Set<String> excludedPaths = new HashSet<>();
+        for (var item : inventory) {
+            String path = text(item.get("path")).replace('\\', '/');
+            String role = text(item.get("role"));
+            if ("context".equals(role) && !scoringPaths.contains(path)) contextPaths.add(path);
+            else if ("excluded".equals(role) && !scoringPaths.contains(path)) excludedPaths.add(path);
+        }
+        List<Map<String, Object>> nodes = maps(rawGraph.get("nodes")).stream()
+                .filter(n -> scoringPaths.contains(text(n.getOrDefault("path", n.get("id"))).replace('\\', '/')))
+                .toList();
+        List<Map<String, Object>> edges = new ArrayList<>();
+        Map<String, Map<String, Object>> edgesByKey = new LinkedHashMap<>();
+        List<Map<String, Object>> auxiliaryReferences = new ArrayList<>();
+        Set<String> seenAux = new HashSet<>();
+
+        for (var rawEdge : maps(rawGraph.get("edges"))) {
+            String src = text(rawEdge.getOrDefault("from", rawEdge.get("source"))).replace('\\', '/');
+            String dst = text(rawEdge.getOrDefault("to", rawEdge.get("target"))).replace('\\', '/');
+            String type = text(rawEdge.getOrDefault("type", "reference"));
+            String detail = text(rawEdge.get("detail"));
+            if (!scoringPaths.contains(src) || dst.isBlank()) continue;
+            if (scoringPaths.contains(dst)) {
+                String key = src + "|" + dst + "|" + type;
+                Map<String, Object> existing = edgesByKey.get(key);
+                if (existing == null) {
+                    Map<String, Object> edge = new LinkedHashMap<>();
+                    edge.put("from", src);
+                    edge.put("to", dst);
+                    edge.put("type", type);
+                    edge.put("target_role", "scoring");
+                    if (!detail.isBlank()) edge.put("detail", detail);
+                    edgesByKey.put(key, edge);
+                    edges.add(edge);
+                } else if (!detail.isBlank() && text(existing.get("detail")).isBlank()) {
+                    existing.put("detail", detail);
+                }
+            } else if (contextPaths.contains(dst) && !excludedPaths.contains(dst)) {
+                String auxKey = src + "|" + dst + "|" + type;
+                if (seenAux.add(auxKey)) {
+                    Map<String, Object> ref = new LinkedHashMap<>();
+                    ref.put("from", src);
+                    ref.put("to", dst);
+                    ref.put("type", type);
+                    ref.put("target_role", "context");
+                    auxiliaryReferences.add(ref);
+                }
+            }
+        }
+
+        List<Map<String, Object>> dependencies = new ArrayList<>();
+        Set<String> seenDeps = new HashSet<>();
+        for (var rawDep : maps(rawGraph.get("dependencies"))) {
+            String src = text(rawDep.get("from_file")).replace('\\', '/');
+            String dstFile = rawDep.get("to_file") == null ? "" : text(rawDep.get("to_file")).replace('\\', '/');
+            String type = text(rawDep.getOrDefault("type", "reference"));
+            String detail = text(rawDep.get("detail"));
+            if (!scoringPaths.contains(src) || dstFile.isBlank()) continue;
+            if (scoringPaths.contains(dstFile)) {
+                String depKey = src + "|" + dstFile + "|" + type + "|" + detail;
+                if (seenDeps.add(depKey)) {
+                    Map<String, Object> dep = new LinkedHashMap<>();
+                    dep.put("from_file", src);
+                    dep.put("from_class", text(rawDep.get("from_class")));
+                    dep.put("to_file", dstFile);
+                    dep.put("to_class", text(rawDep.get("to_class")));
+                    dep.put("type", type);
+                    dep.put("detail", detail);
+                    dep.put("target_role", "scoring");
+                    dependencies.add(dep);
+                }
+                String edgeKey = src + "|" + dstFile + "|" + type;
+                Map<String, Object> existing = edgesByKey.get(edgeKey);
+                if (existing == null) {
+                    Map<String, Object> edge = new LinkedHashMap<>();
+                    edge.put("from", src);
+                    edge.put("to", dstFile);
+                    edge.put("type", type);
+                    edge.put("target_role", "scoring");
+                    if (!detail.isBlank()) edge.put("detail", detail);
+                    edgesByKey.put(edgeKey, edge);
+                    edges.add(edge);
+                } else if (!detail.isBlank() && text(existing.get("detail")).isBlank()) {
+                    existing.put("detail", detail);
+                }
+            } else if (contextPaths.contains(dstFile) && !excludedPaths.contains(dstFile)) {
+                String auxKey = src + "|" + dstFile + "|" + type;
+                if (seenAux.add(auxKey)) {
+                    Map<String, Object> ref = new LinkedHashMap<>();
+                    ref.put("from", src);
+                    ref.put("to", dstFile);
+                    ref.put("type", type);
+                    ref.put("target_role", "context");
+                    auxiliaryReferences.add(ref);
+                }
+            }
+        }
+
+        for (var rawAux : maps(rawGraph.get("auxiliary_references"))) {
+            String src = text(rawAux.getOrDefault("from", rawAux.get("source"))).replace('\\', '/');
+            String dst = text(rawAux.getOrDefault("to", rawAux.get("target"))).replace('\\', '/');
+            String type = text(rawAux.getOrDefault("type", "reference"));
+            if (scoringPaths.contains(src) && contextPaths.contains(dst) && !excludedPaths.contains(dst)) {
+                String auxKey = src + "|" + dst + "|" + type;
+                if (seenAux.add(auxKey)) {
+                    Map<String, Object> ref = new LinkedHashMap<>();
+                    ref.put("from", src);
+                    ref.put("to", dst);
+                    ref.put("type", type);
+                    ref.put("target_role", "context");
+                    auxiliaryReferences.add(ref);
+                }
+            }
+        }
+
+        Map<String, Object> filtered = new LinkedHashMap<>();
+        filtered.put("nodes", nodes);
+        filtered.put("edges", edges);
+        filtered.put("scope_note", "仅保留评分范围内的文件节点与跨文件依赖边，外部依赖与非目标语言代码不作为知识点证据");
+        if (!dependencies.isEmpty()) filtered.put("dependencies", dependencies);
+        if (!auxiliaryReferences.isEmpty()) filtered.put("auxiliary_references", auxiliaryReferences);
+        return filtered;
+    }
+
+    /** Build deterministic cross-language canonical payload matching Python scoring_scope.canonical_scope_payload. */
+    public static Map<String, Object> canonicalScopePayload(Map<String, Object> scope, List<Map<String, Object>> scoringFiles) {
+        List<Map<String, Object>> files = new ArrayList<>();
+        for (var item : maps(scope.get("files"))) {
+            Map<String, Object> normalized = new TreeMap<>();
+            normalized.put("language", text(item.get("language")));
+            normalized.put("path", normalizePosixPath(text(item.get("path"))));
+            normalized.put("reason", text(item.get("reason")));
+            normalized.put("role", text(item.get("role")));
+            files.add(normalized);
+        }
+        files.sort(Comparator.comparing((Map<String, Object> m) -> text(m.get("path")))
+                .thenComparing(m -> text(m.get("role")))
+                .thenComparing(m -> text(m.get("language")))
+                .thenComparing(m -> text(m.get("reason"))));
+
+        List<Map<String, Object>> dimScopes = new ArrayList<>();
+        for (var item : maps(scope.get("dimension_scopes"))) {
+            List<String> sFiles = strings(item.get("scoring_files")).stream()
+                    .map(ScoringScopeService::normalizePosixPath)
+                    .distinct()
+                    .sorted()
+                    .toList();
+            List<String> tLangs = strings(item.get("target_languages")).stream()
+                    .map(ScoringScopeService::normalizeLanguage)
+                    .distinct()
+                    .sorted()
+                    .toList();
+            Map<String, Object> normalized = new TreeMap<>();
+            normalized.put("name", text(item.get("name")));
+            normalized.put("reason", text(item.get("reason")));
+            normalized.put("review_required", Boolean.TRUE.equals(item.get("review_required")));
+            normalized.put("scoring_files", sFiles);
+            normalized.put("target_languages", tLangs);
+            dimScopes.add(normalized);
+        }
+        dimScopes.sort(Comparator.comparing((Map<String, Object> m) -> text(m.get("name")))
+                .thenComparing(m -> text(m.get("reason")))
+                .thenComparing(m -> String.join(",", strings(m.get("scoring_files"))))
+                .thenComparing(m -> String.join(",", strings(m.get("target_languages")))));
+
+        List<Map<String, Object>> fileHashes = new ArrayList<>();
+        for (var item : scoringFiles == null ? List.<Map<String, Object>>of() : scoringFiles) {
+            if (item == null) continue;
+            Map<String, Object> entry = new TreeMap<>();
+            entry.put("path", normalizePosixPath(text(item.get("path"))));
+            entry.put("sha256", hash(text(item.get("content"))));
+            fileHashes.add(entry);
+        }
+        fileHashes.sort(Comparator.comparing((Map<String, Object> m) -> text(m.get("path")))
+                .thenComparing(m -> text(m.get("sha256"))));
+
+        List<String> targets = strings(scope.get("target_languages")).stream()
+                .map(ScoringScopeService::normalizeLanguage)
+                .distinct()
+                .sorted()
+                .toList();
+
+        Map<String, Object> payload = new TreeMap<>();
+        payload.put("dimension_scopes", dimScopes);
+        payload.put("files", files);
+        payload.put("requested_language", text(scope.get("requested_language")));
+        payload.put("resolution", text(scope.get("resolution")));
+        payload.put("review_required", Boolean.TRUE.equals(scope.get("review_required")));
+        payload.put("scoring_file_hashes", fileHashes);
+        payload.put("target_languages", targets);
+        payload.put("version", text(scope.get("version")).isBlank() ? VERSION : text(scope.get("version")));
+        return payload;
+    }
+
+    public static String computeScopeId(Map<String, Object> scope, List<Map<String, Object>> scoringFiles) {
+        return hash(stableJson(canonicalScopePayload(scope, scoringFiles)));
+    }
+
+    /** Legacy Java scope-id-v1 computation retained for reading/verifying pre-M02 persisted reports and tasks. */
+    public static String computeLegacyScopeId(Map<String, Object> scope, List<Map<String, Object>> scoringFiles) {
+        Map<String, Object> legacyScope = new LinkedHashMap<>();
+        for (var entry : scope.entrySet()) {
+            if (!Set.of("scope_id", "scope_id_version", "report_markdown").contains(entry.getKey())) {
+                legacyScope.put(entry.getKey(), entry.getValue());
+            }
+        }
+        List<String> contentHashes = (scoringFiles == null ? List.<Map<String, Object>>of() : scoringFiles)
+                .stream()
+                .map(f -> hash(text(f.get("content"))))
+                .toList();
+        return hash(stableJson(legacyScope) + contentHashes);
+    }
+
+    /** Compare expected vs returned/stored scope_id with explicit backward compatibility for legacy scope-id-v1. */
+    public static boolean scopeIdsCompatible(Map<String, Object> expectedScope,
+                                             Map<String, Object> actualScope,
+                                             List<Map<String, Object>> scoringFiles) {
+        if (expectedScope == null || actualScope == null) {
+            return false;
+        }
+        String expectedId = text(expectedScope.get("scope_id")).trim();
+        String actualId = text(actualScope.get("scope_id")).trim();
+        if (expectedId.isBlank() || actualId.isBlank()) {
+            return false;
+        }
+        if (expectedId.equals(actualId)) {
+            return true;
+        }
+        String expectedVer = text(expectedScope.get("scope_id_version")).isBlank()
+                ? LEGACY_SCOPE_ID_VERSION : text(expectedScope.get("scope_id_version"));
+        String actualVer = text(actualScope.get("scope_id_version")).isBlank()
+                ? LEGACY_SCOPE_ID_VERSION : text(actualScope.get("scope_id_version"));
+        if (SCOPE_ID_VERSION.equals(expectedVer) && SCOPE_ID_VERSION.equals(actualVer)) {
+            return false;
+        }
+        if (scoringFiles != null) {
+            if (!SCOPE_ID_VERSION.equals(expectedVer) && SCOPE_ID_VERSION.equals(actualVer)) {
+                return expectedId.equals(computeLegacyScopeId(actualScope, scoringFiles));
+            }
+            if (!SCOPE_ID_VERSION.equals(actualVer) && SCOPE_ID_VERSION.equals(expectedVer)) {
+                return actualId.equals(computeLegacyScopeId(expectedScope, scoringFiles));
+            }
+        }
+        return false;
+    }
+
+    public static String normalizePosixPath(String path) {
+        return path == null ? "" : path.replace('\\', '/');
     }
 
     private static String stableJson(Map<String, Object> value) {

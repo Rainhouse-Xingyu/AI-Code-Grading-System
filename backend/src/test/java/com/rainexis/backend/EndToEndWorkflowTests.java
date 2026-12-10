@@ -123,7 +123,7 @@ class EndToEndWorkflowTests {
             return;
         }
         String response = """
-                {"choices":[{"message":{"content":"{\\"total_score\\":85,\\"dimension_scores\\":[{\\"name\\":\\"功能完整性\\",\\"score\\":85,\\"max_score\\":100,\\"comment\\":\\"测试模型评分\\"}],\\"issues\\":[],\\"file_analysis\\":[],\\"report_markdown\\":\\"# 模型评分报告\\",\\"suggestion\\":[]}"}}],"usage":{"total_tokens":123}}
+                {"choices":[{"message":{"content":"{\\"total_score\\":85,\\"dimension_scores\\":[{\\"name\\":\\"功能完整性 - 核心功能\\",\\"score\\":85,\\"max_score\\":100,\\"comment\\":\\"测试模型评分\\"}],\\"issues\\":[],\\"file_analysis\\":[],\\"report_markdown\\":\\"# 模型评分报告\\",\\"suggestion\\":[]}"}}],"usage":{"total_tokens":123}}
                 """;
         byte[] body = response.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().add("Content-Type", "application/json; charset=utf-8");
@@ -235,7 +235,7 @@ class EndToEndWorkflowTests {
         assertThat(parsedSubmission.getStatus()).isEqualTo("parsed");
         assertThat(parsedSubmission.getFileCount()).isEqualTo(2);
         assertThat(parsedSubmission.getCurrentReportId()).isNull();
-        assertThat(parsedSubmission.getFileUrl())
+        assertThat(parsedSubmission.getFileUrl().replace('\\', '/'))
                 .contains("/submission_zip/")
                 .matches(".*/submission_zip/\\d{4}/\\d{2}/[0-9a-f\\-]{36}/s001_Alice\\.zip$");
 
@@ -328,7 +328,7 @@ class EndToEndWorkflowTests {
         assertThat(report.path("totalScore").decimalValue()).isEqualByComparingTo(report.path("averageScore").decimalValue());
         assertThat(report.path("reportMarkdown").asText()).contains("AI 语义评分报告", "大模型评分结果", "语言与 AST 规则证据");
         assertThat(report.path("reportMarkdown").asText()).containsOnlyOnce("## 语言与 AST 规则证据")
-                .contains("AI 建议总分（最终成绩以教师复核发布为准）", "AI过程性应用: 成功（未配置，不参与计分）")
+                .contains("AI 建议总分（最终成绩以教师复核发布为准）", "AI过程性应用: 已跳过（未配置，不参与计分）")
                 .doesNotContain("- 最终总分:", "AI过程性应用: 成功（0.00/100）");
         String modifiedScores = objectMapper.writeValueAsString(List.of(
                 Map.of("name", "人工复核", "score", 90.5, "max_score", 100, "comment", "运行通过，适当加分。")
@@ -497,12 +497,16 @@ class EndToEndWorkflowTests {
                 .andExpect(jsonPath("$.data[0].status").value("reviewed"))
                 .andExpect(jsonPath("$.data[0].publishStatus").value(2));
 
+        // M02-R1: 后端严格根据 modifiedJson 重算最终总分、不信任前端单独提交的汇总分，因此撤回修改分项分值至 91。
+        String retractedModifiedScores = objectMapper.writeValueAsString(List.of(
+                Map.of("name", "人工复核", "score", 91, "max_score", 100, "comment", "撤回后可修改")
+        ));
         mockMvc.perform(put("/api/v1/teacher-reviews/" + submissionId)
                         .header("Authorization", bearer(teacherToken))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"finalScore":91,"finalComment":"撤回后可修改","modifiedJson":%s}
-                                """.formatted(objectMapper.writeValueAsString(modifiedScores))))
+                                """.formatted(objectMapper.writeValueAsString(retractedModifiedScores))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.finalScore").value(91));
 
@@ -1691,8 +1695,11 @@ class EndToEndWorkflowTests {
         TSubmission rescored = submissionMapper.selectById(submissionId);
         assertThat(rescored.getStatus()).isEqualTo("scored");
         assertThat(rescored.getCurrentReportId()).isNotEqualTo(firstReportId);
+        // M02-04: Rescoring retains historical reports instead of physically deleting them, and switches current_report_id cleanly.
         assertThat(reportMapper.selectCount(new LambdaQueryWrapper<TAiReport>()
-                .eq(TAiReport::getSubmissionId, submissionId))).isEqualTo(1);
+                .eq(TAiReport::getSubmissionId, submissionId))).isEqualTo(2);
+        assertThat(reportMapper.selectById(firstReportId).getCurrent()).isFalse();
+        assertThat(reportMapper.selectById(rescored.getCurrentReportId()).getCurrent()).isTrue();
     }
 
     @Test

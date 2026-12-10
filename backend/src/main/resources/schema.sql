@@ -166,8 +166,8 @@ CREATE TABLE IF NOT EXISTS t_ai_task (
   submission_id BIGINT NOT NULL,
   assignment_id BIGINT NOT NULL,
   batch_id VARCHAR(64),
-  model_name VARCHAR(50),
-  status VARCHAR(20) DEFAULT 'pending',
+  model_name VARCHAR(128),
+  status VARCHAR(32) DEFAULT 'pending',
   prompt_tokens INT DEFAULT 0,
   completion_tokens INT DEFAULT 0,
   total_tokens INT DEFAULT 0,
@@ -175,7 +175,27 @@ CREATE TABLE IF NOT EXISTS t_ai_task (
   retry_count INT DEFAULT 0,
   start_time TIMESTAMP,
   end_time TIMESTAMP,
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  round_no INT DEFAULT 1,
+  retry_mode VARCHAR(32) DEFAULT 'full',
+  target_stages VARCHAR(128),
+  rubric_hash VARCHAR(64),
+  source_hash VARCHAR(64),
+  scope_id VARCHAR(128),
+  queued_at TIMESTAMP,
+  heartbeat_at TIMESTAMP,
+  lease_expires_at TIMESTAMP,
+  worker_id VARCHAR(128),
+  execution_id VARCHAR(64),
+  lease_version INT NOT NULL DEFAULT 0,
+  recovery_count INT NOT NULL DEFAULT 0,
+  stream_message_id VARCHAR(64),
+  dispatch_status VARCHAR(32) NOT NULL DEFAULT 'not_dispatched',
+  dispatch_started_at TIMESTAMP,
+  current_phase VARCHAR(32),
+  active_lock_key VARCHAR(128),
+  first_started_at TIMESTAMP,
+  UNIQUE (active_lock_key)
 );
 
 CREATE TABLE IF NOT EXISTS t_ai_log (
@@ -184,7 +204,7 @@ CREATE TABLE IF NOT EXISTS t_ai_log (
   submission_id BIGINT NOT NULL,
   level VARCHAR(20) DEFAULT 'INFO',
   message LONGTEXT,
-  model_name VARCHAR(50),
+  model_name VARCHAR(128),
   duration_ms BIGINT DEFAULT 0,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -193,11 +213,11 @@ CREATE TABLE IF NOT EXISTS t_ai_report (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   submission_id BIGINT NOT NULL,
   task_id BIGINT,
-  model_name VARCHAR(50),
+  model_name VARCHAR(128),
   total_score DECIMAL(5,2),
-  llm_status VARCHAR(20),
-  keyword_status VARCHAR(20),
-  ai_process_status VARCHAR(20),
+  llm_status VARCHAR(32),
+  keyword_status VARCHAR(32),
+  ai_process_status VARCHAR(32),
   llm_score DECIMAL(5,2),
   keyword_score DECIMAL(5,2),
   ai_process_score DECIMAL(5,2),
@@ -211,7 +231,13 @@ CREATE TABLE IF NOT EXISTS t_ai_report (
   token_usage INT DEFAULT 0,
   report_markdown LONGTEXT,
   suggestion LONGTEXT,
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  round_no INT DEFAULT 1,
+  is_current TINYINT DEFAULT 0,
+  report_status VARCHAR(32),
+  scope_id VARCHAR(128),
+  rubric_hash VARCHAR(64),
+  source_hash VARCHAR(64)
 );
 
 CREATE TABLE IF NOT EXISTS t_teacher_review (
@@ -235,4 +261,81 @@ CREATE TABLE IF NOT EXISTS t_grade_publish (
   report_id BIGINT,
   is_published TINYINT DEFAULT 0,
   published_at TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS t_ai_call_usage (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  task_id BIGINT NOT NULL,
+  submission_id BIGINT NOT NULL,
+  assignment_id BIGINT NOT NULL,
+  idempotency_key VARCHAR(128) NOT NULL,
+  attempt_index INT NOT NULL DEFAULT 1,
+  stage VARCHAR(32) NOT NULL DEFAULT 'source',
+  provider VARCHAR(32) NOT NULL DEFAULT 'deepseek',
+  requested_model VARCHAR(128),
+  model_name VARCHAR(128),
+  status VARCHAR(20) NOT NULL DEFAULT 'success',
+  error_code VARCHAR(64),
+  finish_reason VARCHAR(32),
+  http_status INT,
+  prompt_tokens INT,
+  completion_tokens INT,
+  total_tokens INT,
+  reasoning_tokens INT,
+  cached_prompt_tokens INT,
+  cache_miss_tokens INT,
+  non_reasoning_tokens INT,
+  group_id VARCHAR(32),
+  usage_source VARCHAR(20) NOT NULL DEFAULT 'unknown',
+  latency_ms BIGINT DEFAULT 0,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS t_ai_stage_result (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  task_id BIGINT NOT NULL,
+  submission_id BIGINT NOT NULL,
+  assignment_id BIGINT NOT NULL,
+  round_no INT NOT NULL DEFAULT 1,
+  stage VARCHAR(64) NOT NULL,
+  status VARCHAR(32) NOT NULL DEFAULT 'pending',
+  execution_id VARCHAR(64),
+  model_name VARCHAR(128),
+  error_code VARCHAR(64),
+  error_message LONGTEXT,
+  scope_id VARCHAR(128),
+  rubric_hash VARCHAR(64),
+  source_hash VARCHAR(64),
+  score DECIMAL(5,2),
+  token_usage INT DEFAULT 0,
+  result_json LONGTEXT,
+  started_at TIMESTAMP,
+  finished_at TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (task_id, stage)
+);
+
+CREATE TABLE IF NOT EXISTS t_ai_dead_letter (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  task_id BIGINT NOT NULL,
+  submission_id BIGINT NOT NULL,
+  assignment_id BIGINT NOT NULL,
+  round_no INT NOT NULL DEFAULT 1,
+  execution_id VARCHAR(64),
+  failure_stage VARCHAR(32) NOT NULL,
+  error_type VARCHAR(64) NOT NULL,
+  error_message VARCHAR(1000),
+  retry_count INT NOT NULL DEFAULT 0,
+  first_failed_at TIMESTAMP NOT NULL,
+  last_failed_at TIMESTAMP NOT NULL,
+  stage_result_ids VARCHAR(255),
+  usage_record_ids VARCHAR(255),
+  safe_to_retry TINYINT NOT NULL DEFAULT 1,
+  status VARCHAR(32) NOT NULL DEFAULT 'open',
+  resolution_note VARCHAR(500),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (task_id, execution_id, failure_stage)
 );

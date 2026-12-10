@@ -179,3 +179,79 @@ def analyze_code(code_json: dict[str, Any], rubric_json: dict[str, Any]) -> dict
     for check in checks:
         lines.append(f"- {check['dimension']}：语法约束 {check['status']}，{check['requirement']}。")
     return {"version": "semantic-v1", "scoring_scope": scope, "scope_id": scope["scope_id"], "model_name": "language-ast-evidence", "model_source": "evidence", "declared_language": declared or "auto", "detected_languages": languages, "files": files, "checks": checks, "dimension_scores": [], "review_required": scope["review_required"] or not files or len(verified) != len(files) or any(item.get("language_mismatch") for item in files) or any(check["status"] != "satisfied" for check in checks), "report_markdown": "\n".join(lines)}
+
+
+def compact_evidence_for_prompt(evidence: dict[str, Any]) -> dict[str, Any]:
+    """Build a deduplicated prompt view of AST evidence without losing facts or lines.
+
+    Omits nested scoring_scope, UI report_markdown, and per-fact repeated file paths
+    while preserving version, detected languages, checks, status, syntax, concept_counts,
+    and every AST fact (concept, node_type, line, and end_line when multi-line).
+    """
+    if not isinstance(evidence, dict):
+        return {}
+    compact_files = []
+    for item in evidence.get("files") or []:
+        if not isinstance(item, dict):
+            continue
+        grouped_lines: dict[tuple[str, str], list[int]] = {}
+        grouped_spans: dict[tuple[str, str], set[str]] = {}
+        for fact in item.get("facts") or []:
+            if not isinstance(fact, dict):
+                continue
+            concept = str(fact.get("concept") or "")
+            node_type = str(fact.get("node_type") or "")
+            line = fact.get("line")
+            end_line = fact.get("end_line")
+            if isinstance(line, int):
+                grouped_lines.setdefault((concept, node_type), []).append(line)
+                if isinstance(end_line, int) and end_line != line:
+                    grouped_spans.setdefault((concept, node_type), set()).add(f"{line}-{end_line}")
+        compact_facts = []
+        for (concept, node_type), lines in grouped_lines.items():
+            entry: dict[str, Any] = {
+                "concept": concept,
+                "node_type": node_type,
+                "lines": sorted(set(lines)),
+            }
+            spans = grouped_spans.get((concept, node_type))
+            if spans:
+                entry["spans"] = sorted(spans, key=lambda s: tuple(int(p) for p in s.split("-")))
+            compact_facts.append(entry)
+        file_view: dict[str, Any] = {
+            "file": item.get("file"),
+            "language": item.get("language"),
+            "status": item.get("status"),
+            "syntax": item.get("syntax") or [],
+            "concept_counts": item.get("concept_counts") or {},
+            "facts": compact_facts,
+        }
+        if item.get("reason"):
+            file_view["reason"] = item["reason"]
+        if item.get("language_mismatch"):
+            file_view["language_mismatch"] = True
+        if item.get("facts_truncated"):
+            file_view["facts_truncated"] = True
+        compact_files.append(file_view)
+
+    compact_checks = []
+    for check in evidence.get("checks") or []:
+        if not isinstance(check, dict):
+            continue
+        compact_checks.append({
+            "dimension": check.get("dimension"),
+            "requirement": check.get("requirement"),
+            "status": check.get("status"),
+            "observed_syntax": check.get("observed_syntax") or [],
+        })
+
+    result: dict[str, Any] = {
+        "version": evidence.get("version", "semantic-v1"),
+        "declared_language": evidence.get("declared_language", "auto"),
+        "detected_languages": evidence.get("detected_languages") or [],
+        "review_required": bool(evidence.get("review_required")),
+        "files": compact_files,
+    }
+    if compact_checks:
+        result["checks"] = compact_checks
+    return result

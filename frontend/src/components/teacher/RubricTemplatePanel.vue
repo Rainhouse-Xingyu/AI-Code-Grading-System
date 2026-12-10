@@ -141,8 +141,8 @@
                       <el-form-item label="满分"><el-input-number v-model="row.pointScore" :min="0.1" :precision="2" controls-position="right" /></el-form-item>
                       <el-form-item label="评分方式">
                         <el-select v-model="row.scoringMethod" placeholder="自动识别">
-                          <el-option label="AI语义＋规则校验" value="ai_semantic" :disabled="`${row.dimensionName} ${row.pointName}`.includes('过程性应用')" />
-                          <el-option label="AI语义评分" value="ai_only" />
+                          <el-option label="AI语义＋规则校验" value="ai_semantic" :disabled="`${row.dimensionName} ${row.pointName}`.toLowerCase().includes('过程性应用') || `${row.dimensionName} ${row.pointName}`.toLowerCase().includes('ai过程')" />
+                          <el-option label="AI语义评分" value="ai_only" :disabled="`${row.dimensionName} ${row.pointName}`.toLowerCase().includes('过程性应用') || `${row.dimensionName} ${row.pointName}`.toLowerCase().includes('ai过程')" />
                           <el-option label="教师评分" value="manual" />
                         </el-select>
                       </el-form-item>
