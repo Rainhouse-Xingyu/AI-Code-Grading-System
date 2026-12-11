@@ -1,0 +1,40 @@
+services:
+  backend:
+    cpus: 2.10
+    mem_limit: 3072m
+    environment:
+      JAVA_OPTS: "-Xms256m -Xmx1536m -XX:MaxDirectMemorySize=256m -XX:+ExitOnOutOfMemoryError"
+      AI_MAX_QUEUED_TASKS: ${AI_MAX_QUEUED_TASKS:-60}
+
+  model-service:
+    cpus: 0.75
+    mem_limit: 768m
+    environment:
+      AI_WORKER_CONCURRENCY: ${AI_WORKER_CONCURRENCY:-3}
+      AI_GATEWAY_MAX_CONCURRENCY: ${AI_GATEWAY_MAX_CONCURRENCY:-3}
+
+  mysql:
+    cpus: 0.80
+    mem_limit: 1152m
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --innodb-buffer-pool-size=512M
+
+  redis:
+    cpus: 0.25
+    mem_limit: 768m
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - "${REDIS_PASSWORD:?set REDIS_PASSWORD in the site's protected environment file}"
+      - --maxmemory
+      - 512mb
+      - --maxmemory-policy
+      - noeviction
+
+  frontend:
+    cpus: 0.10
+    mem_limit: 128m
