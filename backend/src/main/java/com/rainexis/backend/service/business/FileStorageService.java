@@ -20,6 +20,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -32,6 +34,7 @@ import org.springframework.web.multipart.MultipartFile;
  */
 @Service
 public class FileStorageService {
+    private static final Logger log = LoggerFactory.getLogger(FileStorageService.class);
     /** 学生提交ZIP文件最大为 50MB */
     private static final long MAX_SUBMISSION_ZIP_SIZE = 50L * 1024 * 1024;
     /** 评分标准文件最大为 10MB */
@@ -49,13 +52,21 @@ public class FileStorageService {
         this.uploadRoot = Paths.get(storageRoot).toAbsolutePath().normalize();
     }
 
-    /** 存储学生提交的ZIP文件 */
-    public StoredFile storeSubmissionZip(MultipartFile file, Long uploaderId, String username, String realName) {
+    /** 先写入 ZIP 文件，提交入库时再登记文件记录。 */
+    public TFile stageSubmissionZip(MultipartFile file, Long uploaderId, String username, String realName) {
         ensureExtension(file, ".zip");
         ensureMaxSize(file, MAX_SUBMISSION_ZIP_SIZE, "文件大小不能超过 50MB");
         ensureZipMagic(file);
         String displayName = safePart(username) + "_" + safePart(realName == null ? "student" : realName) + ".zip";
-        return store(file, uploaderId, "submission_zip", displayName);
+        return writeFile(file, uploaderId, "submission_zip", displayName);
+    }
+
+    public void registerSubmissionZip(TFile file) {
+        fileMapper.insert(file);
+    }
+
+    public void discardSubmissionZip(TFile file) {
+        discardStagedZip(Paths.get(file.getFileUrl()));
     }
 
     /** 存储评分标准文件（支持 .doc、.docx、.xlsx 和 .xls） */
@@ -212,8 +223,15 @@ public class FileStorageService {
         }
     }
 
-    /** 通用文件存储方法：校验 → 创建目录 → 写入文件 → 记录元数据到数据库 */
     private StoredFile store(MultipartFile file, Long uploaderId, String fileType, String forcedStorageName) {
+        TFile record = writeFile(file, uploaderId, fileType, forcedStorageName);
+        fileMapper.insert(record);
+        return new StoredFile(record.getId(), record.getFileName(), record.getStorageName(),
+                Paths.get(record.getFileUrl()), record.getFileSize());
+    }
+
+    /** 写入文件并构造待持久化的元数据。 */
+    private TFile writeFile(MultipartFile file, Long uploaderId, String fileType, String forcedStorageName) {
         if (file.isEmpty()) {
             throw BusinessException.badRequest("上传文件不能为空");
         }
@@ -238,7 +256,14 @@ public class FileStorageService {
             if (!target.startsWith(uploadRoot)) {
                 throw BusinessException.badRequest("非法文件名");
             }
-            file.transferTo(target);
+            try {
+                file.transferTo(target);
+            } catch (IOException | RuntimeException ex) {
+                if (forcedStorageName != null) {
+                    discardStagedZip(target);
+                }
+                throw ex;
+            }
 
             TFile record = new TFile();
             record.setFileName(originalName);
@@ -247,10 +272,19 @@ public class FileStorageService {
             record.setFileType(fileType);
             record.setFileSize(file.getSize());
             record.setUploaderId(uploaderId);
-            fileMapper.insert(record);
-            return new StoredFile(record.getId(), originalName, storageName, target, file.getSize());
+            return record;
         } catch (IOException ex) {
             throw new BusinessException(500, "文件保存失败: " + ex.getMessage());
+        }
+    }
+
+    private void discardStagedZip(Path path) {
+        try {
+            Files.deleteIfExists(path);
+            // 只清理本次上传的 UUID 目录，月份目录仍供其他请求使用。
+            Files.deleteIfExists(path.getParent());
+        } catch (IOException ex) {
+            log.warn("无法清理未入库的提交文件 {}", path, ex);
         }
     }
 

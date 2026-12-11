@@ -7,8 +7,10 @@ import com.rainexis.backend.mapper.TAssignmentClassMapper;
 import com.rainexis.backend.security.AuthUser;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.springframework.stereotype.Service;
 
@@ -130,7 +132,33 @@ public class AssignmentClassService {
         if (current.isAdmin()) return true;
         if (Boolean.TRUE.equals(assignment.getTeacherReleaseRequired())) return "published".equals(assignment.getStatus());
         // teacherId 记录发布人；班级管理权限以当前负责班级为准，管理员代发不改变归属。
-        return !visibleClassNames(assignment, current).isEmpty();
+        return sharesClass(classNames(assignment), managedClassNames(current));
+    }
+
+    Set<Long> visibleAssignmentIds(List<TAssignment> assignments, Set<String> managedClasses) {
+        if (assignments.isEmpty()) return Set.of();
+        List<Long> ids = assignments.stream().map(TAssignment::getId).toList();
+        Map<Long, List<String>> linked = new HashMap<>();
+        assignmentClassMapper.selectList(new LambdaQueryWrapper<TAssignmentClass>()
+                        .select(TAssignmentClass::getAssignmentId, TAssignmentClass::getClassName)
+                        .in(TAssignmentClass::getAssignmentId, ids))
+                .stream().filter(row -> row.getClassName() != null && !row.getClassName().isBlank())
+                .forEach(row -> linked.computeIfAbsent(row.getAssignmentId(), ignored -> new ArrayList<>())
+                        .add(row.getClassName()));
+        Set<Long> visible = new LinkedHashSet<>();
+        for (TAssignment assignment : assignments) {
+            boolean permitted = Boolean.TRUE.equals(assignment.getTeacherReleaseRequired())
+                    ? "published".equals(assignment.getStatus())
+                    : sharesClass(linked.containsKey(assignment.getId())
+                                    ? normalize(linked.get(assignment.getId())) : parseLegacyClassName(assignment.getClassName()),
+                            managedClasses);
+            if (permitted) visible.add(assignment.getId());
+        }
+        return visible;
+    }
+
+    private boolean sharesClass(List<String> targets, java.util.Collection<String> managedClasses) {
+        return targets.stream().anyMatch(managedClasses::contains);
     }
 
     public List<String> allManagedClassNames() {

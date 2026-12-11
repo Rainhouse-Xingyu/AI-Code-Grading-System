@@ -1,5 +1,6 @@
 package com.rainexis.backend.entity;
 
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
@@ -49,9 +50,9 @@ public class TSubmission implements Serializable {
     @TableField("submission_version")
     private Integer submissionVersion;
 
-    /** 是否为当前有效提交（最新版本） */
+    /** 版本切换时显式更新，评分等写入不能把已归档的版本重新设为当前。 */
     @ApiModelProperty("是否为当前有效提交")
-    @TableField("is_current")
+    @TableField(value = "is_current", updateStrategy = FieldStrategy.NEVER)
     private Boolean current;
 
     /** 文件上传时间 */

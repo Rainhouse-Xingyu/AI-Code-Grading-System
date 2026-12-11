@@ -495,9 +495,7 @@ async function resetPassword(row) {
       confirmButtonText: "确认重置",
       cancelButtonText: "取消"
     });
-    const params = new URLSearchParams();
-    params.set("newPassword", value);
-    await props.api.post(`/api/v1/admin/accounts/${row.id}/reset-password?${params.toString()}`, {});
+    await props.api.post(`/api/v1/admin/accounts/${row.id}/reset-password`, { newPassword: value });
     ElMessage.success("密码已重置");
   } catch (error) {
     if (error !== "cancel") {

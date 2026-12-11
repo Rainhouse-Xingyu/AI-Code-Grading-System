@@ -1,5 +1,6 @@
 package com.rainexis.backend.service.business;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.rainexis.backend.common.BusinessException;
 import com.rainexis.backend.entity.TAssignment;
 import com.rainexis.backend.entity.TSubmission;
@@ -11,6 +12,14 @@ import com.rainexis.backend.security.AuthContext;
 import com.rainexis.backend.security.AuthUser;
 import org.springframework.stereotype.Service;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
 
 /**
  * 访问权限控制服务
@@ -20,6 +29,7 @@ import java.time.LocalDateTime;
  */
 @Service
 public class AccessControlService {
+    private static final int LOOKUP_BATCH_SIZE = 500;
     private final TAssignmentMapper assignmentMapper;
     private final TSubmissionMapper submissionMapper;
     private final TUserMapper userMapper;
@@ -149,6 +159,56 @@ public class AccessControlService {
     public boolean canReadAssignmentStats(AuthUser current, TAssignment assignment) {
         return assignment != null
                 && assignmentClassService.teacherCanAccess(assignment, current);
+    }
+
+    /** 统计沿用作业和学生班级的双重权限，批量加载必要字段。 */
+    public Map<Long, TAssignment> readableTokenSubmissions(AuthUser current, Set<Long> submissionIds) {
+        List<TSubmission> submissions = lookup(submissionIds, ids -> submissionMapper.selectList(
+                new LambdaQueryWrapper<TSubmission>().select(TSubmission::getId, TSubmission::getAssignmentId,
+                        TSubmission::getStudentId).in(TSubmission::getId, ids)));
+        Set<Long> assignmentIds = new HashSet<>();
+        Set<Long> studentIds = new HashSet<>();
+        for (TSubmission submission : submissions) {
+            if (submission.getAssignmentId() != null) assignmentIds.add(submission.getAssignmentId());
+            if (submission.getStudentId() != null) studentIds.add(submission.getStudentId());
+        }
+
+        Set<String> managedClasses = current.isAdmin() ? Set.of() : new HashSet<>(teacherClassService.managedClasses(current));
+        Map<Long, TAssignment> assignments = new HashMap<>();
+        lookup(assignmentIds, ids -> {
+            List<TAssignment> batch = assignmentMapper.selectList(new LambdaQueryWrapper<TAssignment>()
+                    .select(TAssignment::getId, TAssignment::getTitle, TAssignment::getClassName,
+                            TAssignment::getStatus, TAssignment::getTeacherReleaseRequired)
+                    .in(TAssignment::getId, ids));
+            if (current.isAdmin()) return batch;
+            Set<Long> visible = assignmentClassService.visibleAssignmentIds(batch, managedClasses);
+            return batch.stream().filter(item -> visible.contains(item.getId())).toList();
+        }).forEach(assignment -> assignments.put(assignment.getId(), assignment));
+
+        Set<Long> managedStudents = new HashSet<>();
+        if (!current.isAdmin()) {
+            lookup(studentIds, ids -> userMapper.selectList(new LambdaQueryWrapper<TUser>()
+                    .select(TUser::getId, TUser::getClassName).in(TUser::getId, ids)))
+                    .stream().filter(student -> managedClasses.contains(student.getClassName()))
+                    .forEach(student -> managedStudents.add(student.getId()));
+        }
+        Map<Long, TAssignment> visible = new HashMap<>();
+        for (TSubmission submission : submissions) {
+            TAssignment assignment = assignments.get(submission.getAssignmentId());
+            if (assignment != null && (current.isAdmin() || managedStudents.contains(submission.getStudentId()))) {
+                visible.put(submission.getId(), assignment);
+            }
+        }
+        return visible;
+    }
+
+    private <T> List<T> lookup(Collection<Long> keys, Function<List<Long>, List<T>> query) {
+        List<Long> ids = new ArrayList<>(keys);
+        List<T> results = new ArrayList<>();
+        for (int offset = 0; offset < ids.size(); offset += LOOKUP_BATCH_SIZE) {
+            results.addAll(query.apply(ids.subList(offset, Math.min(offset + LOOKUP_BATCH_SIZE, ids.size()))));
+        }
+        return results;
     }
 
     public boolean sameClass(String expected, String actual) {

@@ -138,14 +138,18 @@ public class AdminApiController {
 
     @PostMapping("/accounts/{id}/reset-password")
     public ApiResponse<Map<String, Object>> resetPassword(@PathVariable Long id,
-                                                          @RequestParam(defaultValue = DEFAULT_TEACHER_PASSWORD) String newPassword) {
+                                                          @RequestBody PasswordReset request,
+                                                          jakarta.servlet.http.HttpServletRequest httpRequest) {
         AuthContext.requireAdmin();
+        if (httpRequest.getQueryString() != null) {
+            throw BusinessException.badRequest("请在 JSON 请求体中提交密码");
+        }
         TUser user = userMapper.selectById(id);
         if (user == null) {
             throw BusinessException.notFound("账号不存在");
         }
-        passwordService.requireStrong(newPassword);
-        user.setPassword(passwordService.encode(newPassword));
+        passwordService.requireStrong(request == null ? null : request.newPassword());
+        user.setPassword(passwordService.encode(request.newPassword()));
         user.setNeedPasswordChange(true);
         user.setLoginFailCount(0);
         user.setLockedUntil(null);
@@ -153,6 +157,11 @@ public class AdminApiController {
         user.setUpdatedAt(LocalDateTime.now());
         userMapper.updateById(user);
         return ApiResponse.ok(Map.of("id", id, "reset", true));
+    }
+
+    public record PasswordReset(String newPassword) {
+        @Override
+        public String toString() { return "PasswordReset[redacted]"; }
     }
 
     @PostMapping("/accounts/import")

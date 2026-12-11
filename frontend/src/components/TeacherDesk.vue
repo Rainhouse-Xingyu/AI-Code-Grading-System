@@ -470,8 +470,10 @@
                     <strong>模型用量</strong>
                     <span>DeepSeek 配额与报告消耗概览</span>
                   </div>
+                  <el-button size="small" :loading="tokenUsageLoading" @click="refreshTokenUsage">刷新用量</el-button>
                 </div>
               </template>
+              <el-alert v-if="tokenUsageError" title="部分用量数据读取失败，请刷新重试" type="warning" :closable="false" />
               <div v-if="tokenQuota" class="token-quota-grid module-summary-grid">
                 <MetricCard label="DeepSeek 已用" :value="formatTokens(tokenQuota.usedTokens)" />
                 <MetricCard label="剩余配额" :value="formatTokens(tokenQuota.remainingTokens)" />
@@ -1508,6 +1510,9 @@ let semesterFileCleanupRequestId = 0;
 let syncingSubmissionSelection = false;
 const tokenQuota = ref(null);
 const tokenStats = ref(null);
+const tokenUsageLoading = ref(false);
+const tokenUsageError = ref(false);
+let tokenUsageRequest = null;
 const templateSaving = ref(false);
 const templateImporting = ref(false);
 const selectedAssignment = ref(null);
@@ -1702,8 +1707,7 @@ onMounted(async () => {
   refreshManagedClasses();
   refreshStudents();
   refreshRubricTemplates();
-  refreshTokenQuota();
-  refreshTokenStats();
+  refreshTokenUsage();
 });
 
 onUnmounted(() => stopScoringPolling());
@@ -1733,6 +1737,7 @@ watch(selectedAssignment, (nextAssignment, previousAssignment) => {
 });
 
 watch(activeTeacherModule, (nextModule) => {
+  if (nextModule === "tasks") refreshTokenUsage();
   if (nextModule !== "assignments" && assignments.value.some(item => sameEntityId(item.id, selectedAssignment.value) && item.teacherReleaseRequired)) {
     selectedAssignment.value = operationalAssignments.value[0]?.id || null;
   }
@@ -1913,7 +1918,7 @@ async function refreshManagedClasses() {
 }
 
 function refreshAll() {
-  return Promise.all([refreshAssignments(), refreshStudents(), refreshRubricTemplates(), refreshTokenQuota(), refreshTokenStats(), refreshManagedClasses()]);
+  return Promise.all([refreshAssignments(), refreshStudents(), refreshRubricTemplates(), refreshTokenUsage(), refreshManagedClasses()]);
 }
 
 function changeSemester() {
@@ -2055,20 +2060,24 @@ async function refreshRubricTemplates() {
   }
 }
 
-async function refreshTokenQuota() {
-  try {
-    tokenQuota.value = await props.api.get("/api/v1/ai-reports/token-quota");
-  } catch (error) {
-    tokenQuota.value = null;
-  }
-}
+function refreshTokenUsage() {
+  if (activeTeacherModule.value !== "tasks") return;
+  if (tokenUsageRequest) return tokenUsageRequest;
 
-async function refreshTokenStats() {
-  try {
-    tokenStats.value = await props.api.get("/api/v1/ai-reports/token-stats");
-  } catch (error) {
-    tokenStats.value = null;
-  }
+  tokenUsageLoading.value = true;
+  tokenUsageError.value = false;
+  tokenUsageRequest = Promise.allSettled([
+    props.api.get("/api/v1/ai-reports/token-quota"),
+    props.api.get("/api/v1/ai-reports/token-stats")
+  ]).then(([quota, stats]) => {
+    if (quota.status === "fulfilled") tokenQuota.value = quota.value;
+    if (stats.status === "fulfilled") tokenStats.value = stats.value;
+    tokenUsageError.value = quota.status === "rejected" || stats.status === "rejected";
+  }).finally(() => {
+    tokenUsageLoading.value = false;
+    tokenUsageRequest = null;
+  });
+  return tokenUsageRequest;
 }
 
 async function createAssignment(published) {
@@ -2964,8 +2973,6 @@ async function checkScoringProgress(generation = scoringPollGeneration) {
     ) return;
     await syncSubmissionTableSelections();
     taskProgress.value = nextProgress;
-    refreshTokenQuota();
-    refreshTokenStats();
     const watched = nextTasks.filter((task) => watchedIds.includes(task.id));
     if (!watched.length) {
       scheduleNextScoringPoll(generation);
@@ -2974,6 +2981,7 @@ async function checkScoringProgress(generation = scoringPollGeneration) {
     const done = watched.filter((task) => ["success", "failed", "cancelled"].includes(task.status));
     if (done.length === watchedIds.length) {
       stopScoringPolling();
+      refreshTokenUsage();
       if (sameEntityId(editingAssignmentId.value, assignmentId)) {
         refreshEditingAssignmentStats(assignmentId);
       }

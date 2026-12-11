@@ -5,6 +5,7 @@ import java.util.List;
 import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -64,6 +65,7 @@ public class DatabaseMigrationConfig {
         ensureM02WorkflowColumnsAndStageTable();
         ensureM03ReliabilityColumnsAndDeadLetterTable();
         ensureM04AccuracyAndCostColumns();
+        ensureGradingQueryIndexes();
         // M01-07: Do NOT unconditionally zero out fallback-local token usage on startup;
         // real LLM tokens consumed before falling back must be preserved.
         removeLegacySuperAdmin();
@@ -395,24 +397,52 @@ public class DatabaseMigrationConfig {
         }
     }
 
+    private void ensureGradingQueryIndexes() {
+        ensureIndexIfMissing("t_ai_task", "idx_ai_task_batch", "batch_id");
+        ensureIndexIfMissing("t_ai_call_usage", "idx_ai_call_usage_task", "task_id");
+        ensureIndexIfMissing("t_ai_call_usage", "idx_ai_call_usage_submission", "submission_id");
+        ensureIndexIfMissing("t_ai_call_usage", "idx_ai_call_usage_assignment", "assignment_id");
+        ensureIndexIfMissing("t_ai_stage_result", "idx_ai_stage_submission_round", "submission_id, round_no");
+        ensureIndexIfMissing("t_ai_stage_result", "idx_ai_stage_assignment", "assignment_id");
+    }
+
     private void ensureIndexIfMissing(String table, String indexName, String columnList) {
-        try {
-            String currentSchema = jdbcTemplate.execute((ConnectionCallback<String>) connection -> {
-                String productName = connection.getMetaData().getDatabaseProductName().toLowerCase();
-                return (productName.contains("mysql") || productName.contains("mariadb"))
-                        ? connection.getCatalog() : connection.getSchema();
-            });
-            Integer exists = jdbcTemplate.queryForObject("""
-                    SELECT COUNT(*) FROM information_schema.statistics
-                    WHERE LOWER(table_schema)=LOWER(?) AND LOWER(table_name)=LOWER(?) AND LOWER(index_name)=LOWER(?)
-                    """, Integer.class, currentSchema, table, indexName);
-            if (exists != null && exists > 0) {
-                return;
-            }
-            jdbcTemplate.execute("CREATE INDEX " + indexName + " ON " + table + " (" + columnList + ")");
-        } catch (Exception ex) {
-            log.debug("Skip adding index {} on {}: {}", indexName, table, ex.getMessage());
+        String create = indexName + " ON " + table + " (" + columnList + ")";
+        String catalog = jdbcTemplate.execute((ConnectionCallback<String>) connection -> {
+            String product = connection.getMetaData().getDatabaseProductName().toLowerCase(java.util.Locale.ROOT);
+            return (product.contains("mysql") || product.contains("mariadb")) ? connection.getCatalog() : null;
+        });
+        if (catalog == null) {
+            jdbcTemplate.execute("CREATE INDEX IF NOT EXISTS " + create);
+            return;
         }
+
+        String columns = String.join(",", columnList.split("\\s*,\\s*"));
+        if (hasFullColumnIndexPrefix(catalog, table, columns)) {
+            return;
+        }
+        try {
+            jdbcTemplate.execute("CREATE INDEX " + create);
+        } catch (DataAccessException ex) {
+            if (!hasFullColumnIndexPrefix(catalog, table, columns)) {
+                throw ex;
+            }
+            log.info("Concurrent migration already supplied index {} on {}", indexName, table);
+        }
+    }
+
+    private boolean hasFullColumnIndexPrefix(String catalog, String table, String columns) {
+        int width = columns.split(",").length;
+        Integer matches = jdbcTemplate.queryForObject("""
+                SELECT COUNT(*) FROM (
+                  SELECT index_name FROM information_schema.statistics
+                  WHERE table_schema = ? AND table_name = ? AND seq_in_index <= ? AND index_type = 'BTREE'
+                  GROUP BY index_name
+                  HAVING COUNT(*) = ? AND COUNT(sub_part) = 0
+                    AND GROUP_CONCAT(LOWER(column_name) ORDER BY seq_in_index) = ?
+                ) matching_indexes
+                """, Integer.class, catalog, table, width, width, columns);
+        return matches != null && matches > 0;
     }
 
     private void ensureUniqueConstraint(String table, String constraintName, String columnList) {

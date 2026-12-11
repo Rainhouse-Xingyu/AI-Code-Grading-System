@@ -132,7 +132,9 @@ class BatchReviewTests {
         TTeacherReview review = new TTeacherReview(); review.setSubmissionId(existing.getId()); review.setAiReportId(existing.getCurrentReportId());
         review.setTeacherId(teacher.getId()); review.setFinalScore(new BigDecimal("88")); review.setFinalComment("保留人工意见"); review.setCreatedAt(LocalDateTime.now()); reviews.insert(review);
         TSubmission pending = submission(null);
-        TSubmission historical = submission("70"); historical.setCurrent(false); submissions.updateById(historical);
+        TSubmission historical = submission("70");
+        submissions.update(null, new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<TSubmission>()
+                .eq(TSubmission::getId, historical.getId()).set(TSubmission::getCurrent, false));
         TSubmission noReport = submission(null); noReport.setStatus("scored"); submissions.updateById(noReport);
         TSubmission invalidScore = submission("100.01");
         TSubmission malformed = submission("50"); var badReport = reports.selectById(malformed.getCurrentReportId()); badReport.setScoreDetailJson("invalid-json"); reports.updateById(badReport);

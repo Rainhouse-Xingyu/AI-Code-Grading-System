@@ -8,6 +8,7 @@ import com.lowagie.text.pdf.parser.PdfTextExtractor;
 import com.rainexis.backend.config.DatabaseMigrationConfig;
 import com.rainexis.backend.entity.TAssignment;
 import com.rainexis.backend.entity.TAiReport;
+import com.rainexis.backend.entity.TAiCallUsage;
 import com.rainexis.backend.common.BusinessException;
 import com.rainexis.backend.entity.TFile;
 import com.rainexis.backend.entity.TProjectStructure;
@@ -19,6 +20,7 @@ import com.rainexis.backend.entity.TAiTask;
 import com.rainexis.backend.entity.TUser;
 import com.rainexis.backend.mapper.TAssignmentMapper;
 import com.rainexis.backend.mapper.TAiReportMapper;
+import com.rainexis.backend.mapper.TAiCallUsageMapper;
 import com.rainexis.backend.mapper.TFileMapper;
 import com.rainexis.backend.mapper.TProjectStructureMapper;
 import com.rainexis.backend.mapper.TRubricMapper;
@@ -40,12 +42,17 @@ import java.nio.file.Files;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
@@ -154,6 +161,8 @@ class EndToEndWorkflowTests {
 
     @Autowired
     private TAiReportMapper reportMapper;
+    @Autowired
+    private TAiCallUsageMapper callUsageMapper;
 
     @Autowired
     private TFileMapper fileMapper;
@@ -335,6 +344,8 @@ class EndToEndWorkflowTests {
         ));
         String modifiedMarkdown = "## 教师最终报告\n\n人工调整后报告。";
 
+        assertStudentGradeHidden(studentToken, assignmentId, submissionId);
+
         mockMvc.perform(post("/api/v1/grade-publish/push")
                         .header("Authorization", bearer(teacherToken))
                         .header("X-CSRF-Token", csrf(teacherToken))
@@ -434,6 +445,13 @@ class EndToEndWorkflowTests {
                 .andExpect(jsonPath("$.data.teacherReview.modifiedJson").exists())
                 .andExpect(jsonPath("$.data.teacherReview.modifiedMarkdown").value(modifiedMarkdown))
                 .andExpect(jsonPath("$.data.aiReport.reportMarkdown").exists());
+        mockMvc.perform(get("/api/v1/ai-reports/my/{id}", submissionId)
+                        .header("Authorization", bearer(studentToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.submissionId").value(submissionId));
+        mockMvc.perform(get("/api/v1/submissions/my").header("Authorization", bearer(studentToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].currentScore").value(90.5));
         Long publishId = getJson("/api/v1/grade-publish/my-grade/" + assignmentId, studentToken)
                 .path("data").path("publish").path("id").asLong();
 
@@ -489,6 +507,7 @@ class EndToEndWorkflowTests {
                         .header("X-CSRF-Token", csrf(teacherToken)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.isPublished").value(2));
+        assertStudentGradeHidden(studentToken, assignmentId, submissionId);
 
         mockMvc.perform(get("/api/v1/submissions")
                         .param("assignment_id", String.valueOf(assignmentId))
@@ -634,6 +653,71 @@ class EndToEndWorkflowTests {
                         .header("Authorization", bearer(teacherToken)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.parseFailed").value(1));
+    }
+
+    @Test
+    void failedReuploadsKeepTheLastParsedSubmissionCurrent() throws Exception {
+        String teacherToken = registerTeacher("upload_fail_teacher", "Upload-Failure");
+        Long assignmentId = createPublishedAssignment(teacherToken);
+        importStudent(teacherToken, "upload_fail_student", "Upload Student", "Upload-Failure");
+        String studentToken = login("upload_fail_student", "123456");
+        Long original = submitZip(studentToken, assignmentId);
+
+        for (byte[] invalid : List.of("not a ZIP".getBytes(StandardCharsets.UTF_8),
+                zipWithEntries(Map.of("README.md", "no code")))) {
+            mockMvc.perform(multipart("/api/v1/submissions")
+                            .file(new MockMultipartFile("file", "homework.zip", "application/zip", invalid))
+                            .param("assignmentId", assignmentId.toString())
+                            .header("Authorization", bearer(studentToken)))
+                    .andExpect(status().isBadRequest());
+            mockMvc.perform(get("/api/v1/submissions").param("assignment_id", assignmentId.toString())
+                            .header("Authorization", bearer(teacherToken)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.length()").value(1))
+                    .andExpect(jsonPath("$.data[0].id").value(original.intValue()));
+        }
+
+        List<TSubmission> attempts = submissionMapper.selectList(new LambdaQueryWrapper<TSubmission>()
+                .eq(TSubmission::getAssignmentId, assignmentId).orderByAsc(TSubmission::getSubmissionVersion));
+        assertThat(attempts).extracting(TSubmission::getStatus).containsExactly("parsed", "parse_failed");
+        assertThat(attempts).extracting(TSubmission::getCurrent).containsExactly(true, false);
+    }
+
+    @Test
+    void concurrentReuploadsAllocateDistinctVersionsAndKeepOnlyOneCurrent() throws Exception {
+        String teacherToken = registerTeacher("upload_race_teacher", "Upload-Race");
+        Long assignmentId = createPublishedAssignment(teacherToken);
+        importStudent(teacherToken, "upload_race_student", "Upload Student", "Upload-Race");
+        String studentToken = login("upload_race_student", "123456");
+        TSubmission staleSubmission = submissionMapper.selectById(submitZip(studentToken, assignmentId));
+
+        int reuploads = 8;
+        var executor = Executors.newFixedThreadPool(reuploads);
+        var start = new CyclicBarrier(reuploads);
+        List<Future<Long>> requests = new ArrayList<>();
+        try {
+            for (int i = 0; i < reuploads; i++) {
+                requests.add(executor.submit(() -> {
+                    start.await(10, TimeUnit.SECONDS);
+                    return submitZip(studentToken, assignmentId);
+                }));
+            }
+            for (Future<Long> request : requests) {
+                assertThat(request.get(25, TimeUnit.SECONDS)).isPositive();
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+
+        // A score update that read the old version before the uploads must not unarchive it.
+        staleSubmission.setStatus("scoring");
+        submissionMapper.updateById(staleSubmission);
+
+        List<TSubmission> attempts = submissionMapper.selectList(new LambdaQueryWrapper<TSubmission>()
+                .eq(TSubmission::getAssignmentId, assignmentId).orderByAsc(TSubmission::getSubmissionVersion));
+        assertThat(attempts).extracting(TSubmission::getSubmissionVersion).containsExactly(1, 2, 3, 4, 5, 6, 7, 8, 9);
+        assertThat(attempts).filteredOn(row -> Boolean.TRUE.equals(row.getCurrent()))
+                .extracting(TSubmission::getSubmissionVersion).containsExactly(9);
     }
 
     @Test
@@ -1264,6 +1348,55 @@ class EndToEndWorkflowTests {
                 .andExpect(jsonPath("$.data.byAssignment[0].assignmentId").value(assignmentId))
                 .andExpect(jsonPath("$.data.byAssignment[0].tokenUsage").value(15554))
                 .andExpect(jsonPath("$.data.byProvider[*].provider").value(containsInAnyOrder("DeepSeek", "本地模型", "规则兜底")));
+
+        String otherTeacher = registerTeacher("token_other", "CS-OTHER");
+        Long otherAssignment = createPublishedAssignment(otherTeacher, "Other class usage", "java");
+        importStudent(otherTeacher, "token_other_student", "Other Student", "CS-OTHER");
+        Long otherSubmission = submitZip(login("token_other_student", "123456"), otherAssignment);
+        insertAiReport(otherSubmission, "DeepSeek/R1", 77);
+
+        TAiReport shadowed = reportMapper.selectOne(new LambdaQueryWrapper<TAiReport>()
+                .eq(TAiReport::getSubmissionId, submissionId).eq(TAiReport::getTokenUsage, 1234));
+        TAiTask task = new TAiTask();
+        task.setAssignmentId(assignmentId);
+        task.setSubmissionId(submissionId);
+        task.setStatus("success");
+        taskMapper.insert(task);
+        shadowed.setTaskId(task.getId());
+        reportMapper.updateById(shadowed);
+        insertUsage(task, "actual", "success", 100);
+        insertUsage(task, "unknown", "failed", null);
+        insertUsage(task, "reconciled_unknown", "failed", null);
+
+        mockMvc.perform(get("/api/v1/ai-reports/token-stats").header("Authorization", bearer(teacherToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalTokens").value(14420))
+                .andExpect(jsonPath("$.data.reportCount").value(3))
+                .andExpect(jsonPath("$.data.taskCount").value(1))
+                .andExpect(jsonPath("$.data.knownUsageCalls").value(1))
+                .andExpect(jsonPath("$.data.unknownUsageCalls").value(1))
+                .andExpect(jsonPath("$.data.reconciledUnknownCalls").value(1))
+                .andExpect(jsonPath("$.data.byAssignment[0].assignmentId").value(assignmentId))
+                .andExpect(jsonPath("$.data.byAssignment.length()").value(1));
+        mockMvc.perform(get("/api/v1/ai-reports/token-quota").header("Authorization", bearer(teacherToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.usedTokens").value(177));
+    }
+
+    private void insertUsage(TAiTask task, String source, String status, Integer tokens) {
+        TAiCallUsage usage = new TAiCallUsage();
+        usage.setTaskId(task.getId());
+        usage.setAssignmentId(task.getAssignmentId());
+        usage.setSubmissionId(task.getSubmissionId());
+        usage.setIdempotencyKey("quota-regression-" + source);
+        usage.setStage("source_llm");
+        usage.setProvider("deepseek");
+        usage.setModelName("DeepSeek/R1");
+        usage.setUsageSource(source);
+        usage.setStatus(status);
+        usage.setTotalTokens(tokens);
+        usage.setCreatedAt(LocalDateTime.now());
+        callUsageMapper.insert(usage);
     }
 
     @Test
@@ -1854,9 +1987,17 @@ class EndToEndWorkflowTests {
                 .andExpect(jsonPath("$.data.user.needPasswordChange").value(true));
 
         mockMvc.perform(put("/api/v1/users/me/password")
-                        .param("oldPassword", "123456")
-                        .param("newPassword", "Newpass123")
+                        .queryParam("oldPassword", "123456")
+                        .queryParam("newPassword", "Newpass123")
                         .header("Authorization", bearer(studentToken)))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(put("/api/v1/users/me/password")
+                        .header("Authorization", bearer(studentToken))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"oldPassword":"123456","newPassword":"Newpass123"}
+                                """))
                 .andExpect(status().isOk());
 
         mockMvc.perform(get("/api/v1/users/me")
@@ -2099,6 +2240,22 @@ class EndToEndWorkflowTests {
                 .getResponse()
                 .getContentAsString();
         return objectMapper.readTree(json);
+    }
+
+    private void assertStudentGradeHidden(String token, Long assignmentId, Long submissionId) throws Exception {
+        mockMvc.perform(get("/api/v1/submissions/my").header("Authorization", bearer(token)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].currentScore").doesNotExist())
+                .andExpect(jsonPath("$.data[0].currentReportId").doesNotExist())
+                .andExpect(jsonPath("$.data[0].publishedFinalScore").doesNotExist());
+        mockMvc.perform(get("/api/v1/grade-publish/my-grade/{id}", assignmentId).header("Authorization", bearer(token)))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(get("/api/v1/ai-reports/my/{id}", submissionId).header("Authorization", bearer(token)))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(get("/api/v1/ai-reports/{id}", submissionId).header("Authorization", bearer(token)))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/v1/submissions/{id}/download-report", submissionId).header("Authorization", bearer(token)))
+                .andExpect(status().isForbidden());
     }
 
     private JsonNode getJson(String path, String token) throws Exception {

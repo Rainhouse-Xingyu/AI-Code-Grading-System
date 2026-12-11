@@ -6,7 +6,7 @@ services:
       MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-root_pass}
       TZ: Asia/Shanghai
     ports:
-      - "${MYSQL_PORT:-3306}:3306"
+      - "${MYSQL_PORT:-3308}:3306"
     volumes:
       - mysql-data:/var/lib/mysql
       - ./deploy/mysql/001_schema.sql:/docker-entrypoint-initdb.d/001_init.sql:ro

@@ -20,10 +20,12 @@ import com.rainexis.backend.mapper.TTeacherReviewMapper;
 import com.rainexis.backend.security.AuthContext;
 import com.rainexis.backend.service.business.AccessControlService;
 import com.rainexis.backend.service.business.RubricScoringPolicy;
+import com.rainexis.backend.service.business.StudentGradeService;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +53,7 @@ public class GradePublishApiController {
     private final TTeacherReviewMapper reviewMapper;
     private final TAiReportMapper reportMapper;
     private final AccessControlService accessControlService;
+    private final StudentGradeService studentGradeService;
     @Autowired(required = false)
     private ObjectMapper objectMapper;
     @Autowired(required = false)
@@ -61,13 +64,15 @@ public class GradePublishApiController {
                                      TAssignmentMapper assignmentMapper,
                                      TTeacherReviewMapper reviewMapper,
                                      TAiReportMapper reportMapper,
-                                     AccessControlService accessControlService) {
+                                     AccessControlService accessControlService,
+                                     StudentGradeService studentGradeService) {
         this.publishMapper = publishMapper;
         this.submissionMapper = submissionMapper;
         this.assignmentMapper = assignmentMapper;
         this.reviewMapper = reviewMapper;
         this.reportMapper = reportMapper;
         this.accessControlService = accessControlService;
+        this.studentGradeService = studentGradeService;
     }
 
     /** 批量发布成绩（需先完成教师复核，需 CSRF Token） */
@@ -139,22 +144,26 @@ public class GradePublishApiController {
     /** 学生查看自己在某次作业中的已发布成绩 */
     @GetMapping("/my-grade/{assignmentId}")
     public ApiResponse<Map<String, Object>> myGrade(@PathVariable Long assignmentId) {
-        AuthContext.requireStudent();
-        TGradePublish publish = publishMapper.selectOne(new LambdaQueryWrapper<TGradePublish>()
-                .eq(TGradePublish::getAssignmentId, assignmentId)
-                .eq(TGradePublish::getStudentId, AuthContext.get().id())
-                .eq(TGradePublish::getIsPublished, (byte) 1)
-                .last("limit 1"));
-        if (publish == null) {
-            throw BusinessException.notFound("成绩尚未发布");
-        }
-        TSubmission submission = submissionMapper.selectById(publish.getSubmissionId());
-        TTeacherReview review = publish.getReportId() == null ? null : reviewMapper.selectById(publish.getReportId());
-        if (review == null || !publish.getSubmissionId().equals(review.getSubmissionId())) {
-            review = latestReview(publish.getSubmissionId());
-        }
-        TAiReport report = resolvePublishedReport(submission, review);
-        return ApiResponse.ok(Map.of("publish", publish, "submission", submission, "teacherReview", review == null ? "" : review, "aiReport", report));
+        StudentGradeService.PublishedGrade grade = studentGradeService.byAssignment(assignmentId);
+        TSubmission submission = grade.submission();
+        Map<String, Object> studentSubmission = new LinkedHashMap<>();
+        studentSubmission.put("id", submission.getId());
+        studentSubmission.put("assignmentId", submission.getAssignmentId());
+        studentSubmission.put("studentId", submission.getStudentId());
+        studentSubmission.put("fileName", submission.getFileName());
+        studentSubmission.put("submissionVersion", submission.getSubmissionVersion());
+        studentSubmission.put("uploadTime", submission.getUploadTime());
+        studentSubmission.put("late", submission.getLate());
+        studentSubmission.put("status", "published");
+        studentSubmission.put("currentScore", grade.publish().getFinalScore());
+        studentSubmission.put("currentReportId", grade.report() == null ? null : grade.report().getId());
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("publish", grade.publish());
+        payload.put("submission", studentSubmission);
+        payload.put("teacherReview", grade.review() == null ? "" : grade.review());
+        payload.put("aiReport", grade.report());
+        return ApiResponse.ok(payload);
     }
 
     private TTeacherReview latestReview(Long submissionId) {

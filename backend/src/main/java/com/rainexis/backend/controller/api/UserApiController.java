@@ -101,18 +101,28 @@ public class UserApiController {
 
     /** 修改当前用户密码，修改后 Token 版本号递增使旧 Token 失效 */
     @PutMapping("/me/password")
-    public ApiResponse<Void> changePassword(@RequestParam String oldPassword, @RequestParam String newPassword) {
+    public ApiResponse<Void> changePassword(@RequestBody PasswordChange request,
+                                            jakarta.servlet.http.HttpServletRequest httpRequest) {
+        if (httpRequest.getQueryString() != null) {
+            throw BusinessException.badRequest("请在 JSON 请求体中提交密码");
+        }
         TUser user = userMapper.selectById(AuthContext.get().id());
-        if (user == null || !passwordService.matches(oldPassword, user.getPassword())) {
+        if (request == null || request.oldPassword() == null || user == null
+                || !passwordService.matches(request.oldPassword(), user.getPassword())) {
             throw BusinessException.badRequest("旧密码不正确");
         }
-        passwordService.requireStrong(newPassword);
-        user.setPassword(passwordService.encode(newPassword));
+        passwordService.requireStrong(request.newPassword());
+        user.setPassword(passwordService.encode(request.newPassword()));
         user.setNeedPasswordChange(false);
         user.setTokenVersion(nextTokenVersion(user));
         user.setUpdatedAt(LocalDateTime.now());
         userMapper.updateById(user);
         return ApiResponse.ok(null);
+    }
+
+    public record PasswordChange(String oldPassword, String newPassword) {
+        @Override
+        public String toString() { return "PasswordChange[redacted]"; }
     }
 
     /** 通过 Excel 文件批量导入学生（需要 CSRF Token） */

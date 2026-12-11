@@ -2,27 +2,22 @@ package com.rainexis.backend.controller.api;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.rainexis.backend.common.ApiResponse;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.rainexis.backend.common.BusinessException;
 import com.rainexis.backend.entity.TAssignment;
 import com.rainexis.backend.entity.TAiTask;
 import com.rainexis.backend.entity.TGradePublish;
-import com.rainexis.backend.entity.TProjectStructure;
 import com.rainexis.backend.entity.TSubmission;
 import com.rainexis.backend.entity.TUser;
 import com.rainexis.backend.mapper.TAiTaskMapper;
-import com.rainexis.backend.mapper.TAssignmentMapper;
 import com.rainexis.backend.mapper.TGradePublishMapper;
-import com.rainexis.backend.mapper.TProjectStructureMapper;
 import com.rainexis.backend.mapper.TSubmissionMapper;
 import com.rainexis.backend.mapper.TUserMapper;
 import com.rainexis.backend.security.AuthContext;
 import com.rainexis.backend.service.business.AccessControlService;
 import com.rainexis.backend.service.business.AssignmentDownloadService;
-import com.rainexis.backend.service.business.FileStorageService;
 import com.rainexis.backend.service.business.SubmissionCleanupService;
-import com.rainexis.backend.service.business.ZipStructureService;
+import com.rainexis.backend.service.business.SubmissionUploadService;
+import com.rainexis.backend.service.business.StudentGradeService;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
@@ -52,41 +47,33 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
 @RequestMapping("/api/v1/submissions")
 public class SubmissionApiController {
     private final TSubmissionMapper submissionMapper;
-    private final TAssignmentMapper assignmentMapper;
     private final TAiTaskMapper taskMapper;
     private final TGradePublishMapper publishMapper;
-    private final TProjectStructureMapper structureMapper;
     private final TUserMapper userMapper;
     private final AccessControlService accessControlService;
     private final AssignmentDownloadService assignmentDownloadService;
-    private final FileStorageService fileStorageService;
     private final SubmissionCleanupService submissionCleanupService;
-    private final ZipStructureService zipStructureService;
-    private final ObjectMapper objectMapper;
+    private final SubmissionUploadService submissionUploadService;
+    private final StudentGradeService studentGradeService;
 
     public SubmissionApiController(TSubmissionMapper submissionMapper,
-                                   TAssignmentMapper assignmentMapper,
                                    TAiTaskMapper taskMapper,
                                    TGradePublishMapper publishMapper,
-                                   TProjectStructureMapper structureMapper,
                                    TUserMapper userMapper,
                                    AccessControlService accessControlService,
                                    AssignmentDownloadService assignmentDownloadService,
-                                   FileStorageService fileStorageService,
                                    SubmissionCleanupService submissionCleanupService,
-                                   ZipStructureService zipStructureService, ObjectMapper objectMapper) {
+                                   SubmissionUploadService submissionUploadService,
+                                   StudentGradeService studentGradeService) {
         this.submissionMapper = submissionMapper;
-        this.assignmentMapper = assignmentMapper;
         this.taskMapper = taskMapper;
         this.publishMapper = publishMapper;
-        this.structureMapper = structureMapper;
         this.userMapper = userMapper;
         this.accessControlService = accessControlService;
         this.assignmentDownloadService = assignmentDownloadService;
-        this.fileStorageService = fileStorageService;
         this.submissionCleanupService = submissionCleanupService;
-        this.zipStructureService = zipStructureService;
-        this.objectMapper = objectMapper;
+        this.submissionUploadService = submissionUploadService;
+        this.studentGradeService = studentGradeService;
     }
 
     /** 学生上传代码ZIP文件 */
@@ -99,63 +86,8 @@ public class SubmissionApiController {
         if (late && "forbid".equals(latePolicy(assignment))) {
             throw BusinessException.conflict("已超过截止时间，不能提交");
         }
-        TUser student = userMapper.selectById(AuthContext.get().id());
-        TSubmission latest = submissionMapper.selectOne(new LambdaQueryWrapper<TSubmission>()
-                .eq(TSubmission::getAssignmentId, assignmentId)
-                .eq(TSubmission::getStudentId, student.getId())
-                .orderByDesc(TSubmission::getSubmissionVersion)
-                .orderByDesc(TSubmission::getUploadTime)
-                .last("limit 1"));
-        ensureSubmissionStillOpen(latest);
-        TSubmission archived = new TSubmission();
-        archived.setCurrent(false);
-        submissionMapper.update(archived, new LambdaQueryWrapper<TSubmission>()
-                .eq(TSubmission::getAssignmentId, assignmentId)
-                .eq(TSubmission::getStudentId, student.getId())
-                .eq(TSubmission::getCurrent, true));
-        FileStorageService.StoredFile stored = fileStorageService.storeSubmissionZip(file, student.getId(), student.getUsername(), student.getRealName());
-        TSubmission submission = new TSubmission();
-        submission.setAssignmentId(assignmentId);
-        submission.setStudentId(student.getId());
-        submission.setFileUrl(stored.path().toString());
-        submission.setFileName(stored.originalName());
-        submission.setSubmissionVersion(latest == null || latest.getSubmissionVersion() == null ? 1 : latest.getSubmissionVersion() + 1);
-        submission.setCurrent(true);
-        submission.setLanguage(assignment.getLanguage());
-        submission.setUploadTime(uploadTime);
-        submission.setLate(late);
-        submission.setStatus("uploaded");
-        submissionMapper.insert(submission);
-        try {
-            ZipStructureService.StructureResult result = zipStructureService.analyze(stored.path(), assignment.getLanguage(),
-                    assignment.getNormalizedRubricJson() == null ? Map.of() : objectMapper.readValue(assignment.getNormalizedRubricJson(), new TypeReference<Map<String, Object>>() {}),
-                    assignment.getScoringScopeJson() == null ? Map.of() : objectMapper.readValue(assignment.getScoringScopeJson(), new TypeReference<Map<String, Object>>() {}),
-                    assignment.getTitle() + " " + assignment.getCourseName() + " " + assignment.getDescription());
-            TProjectStructure structure = new TProjectStructure();
-            structure.setSubmissionId(submission.getId());
-            structure.setStructureJson(result.structureJson());
-            structure.setLanguage(result.language());
-            structure.setFileCount(result.fileCount());
-            structure.setCreatedAt(LocalDateTime.now());
-            structureMapper.insert(structure);
-            submission.setProjectStructureId(structure.getId());
-            submission.setLanguage(result.language());
-            submission.setFileCount(result.fileCount());
-            submission.setStatus("parsed");
-            submissionMapper.updateById(submission);
-            return ApiResponse.ok(Map.of("submission", submission, "message", "已提交，等待教师评分"));
-        } catch (BusinessException ex) {
-            submission.setStatus("parse_failed");
-            submissionMapper.updateById(submission);
-            throw ex;
-        } catch (Exception ex) {
-            submission.setStatus("parse_failed");
-            submissionMapper.updateById(submission);
-            String message = ex.getMessage() == null || ex.getMessage().isBlank()
-                    ? ex.getClass().getSimpleName()
-                    : ex.getMessage();
-            throw new BusinessException(500, "ZIP 解析失败: " + message);
-        }
+        TSubmission submission = submissionUploadService.upload(assignment, AuthContext.get().id(), file, uploadTime, late);
+        return ApiResponse.ok(Map.of("submission", submission, "message", "已提交，等待教师评分"));
     }
 
     /** 教师将某个学生提交打回重交，并物理删除提交文件、评分任务、日志和报告 */
@@ -200,7 +132,12 @@ public class SubmissionApiController {
         List<TSubmission> submissions = submissionMapper.selectList(new LambdaQueryWrapper<TSubmission>()
                 .eq(TSubmission::getStudentId, AuthContext.get().id())
                 .orderByDesc(TSubmission::getUploadTime));
-        return ApiResponse.ok(submissions.stream().map(this::submissionPayload).toList());
+        Map<Long, TGradePublish> published = studentGradeService.publishedBySubmission();
+        return ApiResponse.ok(submissions.stream().map(submission -> {
+            TGradePublish grade = published.get(submission.getId());
+            if (grade != null && !submission.getAssignmentId().equals(grade.getAssignmentId())) grade = null;
+            return submissionPayload(submission, grade, true);
+        }).toList());
     }
 
     /** 教师/学生下载提交代码 ZIP */
@@ -239,10 +176,14 @@ public class SubmissionApiController {
     }
 
     private Map<String, Object> submissionPayload(TSubmission submission) {
-        TUser student = userMapper.selectById(submission.getStudentId());
         TGradePublish publish = publishMapper.selectOne(new LambdaQueryWrapper<TGradePublish>()
                 .eq(TGradePublish::getSubmissionId, submission.getId())
                 .last("limit 1"));
+        return submissionPayload(submission, publish, false);
+    }
+
+    private Map<String, Object> submissionPayload(TSubmission submission, TGradePublish publish, boolean studentView) {
+        TUser student = userMapper.selectById(submission.getStudentId());
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("id", submission.getId());
         payload.put("assignmentId", submission.getAssignmentId());
@@ -254,9 +195,14 @@ public class SubmissionApiController {
         payload.put("current", Boolean.TRUE.equals(submission.getCurrent()));
         payload.put("uploadTime", submission.getUploadTime());
         payload.put("late", Boolean.TRUE.equals(submission.getLate()));
-        payload.put("status", submission.getStatus());
-        payload.put("currentScore", submission.getCurrentScore());
-        payload.put("currentReportId", submission.getCurrentReportId());
+        String status = submission.getStatus();
+        if (studentView) {
+            if (publish != null) status = "published";
+            else if ("published".equals(status)) status = "reviewed";
+        }
+        payload.put("status", status);
+        payload.put("currentScore", studentView ? (publish == null ? null : publish.getFinalScore()) : submission.getCurrentScore());
+        payload.put("currentReportId", studentView ? null : submission.getCurrentReportId());
         payload.put("fileCount", submission.getFileCount());
         payload.put("language", submission.getLanguage());
         payload.put("publishId", publish == null ? null : publish.getId());
@@ -264,15 +210,6 @@ public class SubmissionApiController {
         payload.put("publishedAt", publish == null ? null : publish.getPublishedAt());
         payload.put("publishedFinalScore", publish == null ? null : publish.getFinalScore());
         return payload;
-    }
-
-    private void ensureSubmissionStillOpen(TSubmission latest) {
-        if (latest == null) {
-            return;
-        }
-        if (List.of("scoring", "partial_scored", "pending_manual", "scored", "reviewed", "published", "failed").contains(latest.getStatus())) {
-            throw BusinessException.conflict("作业已进入评分阶段，不能再次提交");
-        }
     }
 
     private String latestTaskStatus(Long submissionId) {

@@ -315,10 +315,10 @@ function startIdleTimer() {
 async function changePassword() {
   passwordSaving.value = true;
   try {
-    const params = new URLSearchParams();
-    params.set("oldPassword", passwordForm.oldPassword);
-    params.set("newPassword", passwordForm.newPassword);
-    await api.value.put(`/api/v1/users/me/password?${params.toString()}`, {});
+    await api.value.put("/api/v1/users/me/password", {
+      oldPassword: passwordForm.oldPassword,
+      newPassword: passwordForm.newPassword
+    });
     passwordForm.oldPassword = "";
     passwordForm.newPassword = "";
     passwordDialogVisible.value = false;

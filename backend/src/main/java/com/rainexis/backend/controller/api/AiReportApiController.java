@@ -9,19 +9,16 @@ import com.rainexis.backend.common.BusinessException;
 import com.rainexis.backend.entity.TAssignment;
 import com.rainexis.backend.entity.TAiCallUsage;
 import com.rainexis.backend.entity.TAiReport;
-import com.rainexis.backend.entity.TGradePublish;
 import com.rainexis.backend.entity.TProjectStructure;
 import com.rainexis.backend.entity.TRubric;
 import com.rainexis.backend.entity.TSubmission;
-import com.rainexis.backend.entity.TTeacherReview;
 import com.rainexis.backend.mapper.TAssignmentMapper;
 import com.rainexis.backend.mapper.TAiCallUsageMapper;
+import com.rainexis.backend.mapper.TAiCallUsageMapper.TokenQuotaGroup;
 import com.rainexis.backend.mapper.TAiReportMapper;
-import com.rainexis.backend.mapper.TGradePublishMapper;
 import com.rainexis.backend.mapper.TProjectStructureMapper;
 import com.rainexis.backend.mapper.TRubricMapper;
 import com.rainexis.backend.mapper.TSubmissionMapper;
-import com.rainexis.backend.mapper.TTeacherReviewMapper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.RequestParam;
 import com.rainexis.backend.security.AuthContext;
@@ -29,14 +26,17 @@ import com.rainexis.backend.security.AuthUser;
 import com.rainexis.backend.service.business.AccessControlService;
 import com.rainexis.backend.service.business.RubricScoringPolicy;
 import com.rainexis.backend.service.business.RuntimeConfigService;
+import com.rainexis.backend.service.business.StudentGradeService;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.beans.factory.annotation.Value;
@@ -44,6 +44,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * AI 评分报告 API 控制器
@@ -60,18 +61,16 @@ public class AiReportApiController {
     private final String localModel;
     private final RuntimeConfigService runtimeConfigService;
     private final ObjectMapper objectMapper;
-    @Autowired(required = false)
-    private TAiCallUsageMapper callUsageMapper;
-    @Autowired(required = false)
-    private TGradePublishMapper publishMapper;
-    @Autowired(required = false)
-    private TTeacherReviewMapper reviewMapper;
+    private final TAiCallUsageMapper callUsageMapper;
+    private final StudentGradeService studentGradeService;
     @Autowired(required = false)
     private TProjectStructureMapper structureMapper;
     @Autowired(required = false)
     private TRubricMapper rubricMapper;
 
     public AiReportApiController(TAiReportMapper reportMapper,
+                                 TAiCallUsageMapper callUsageMapper,
+                                 StudentGradeService studentGradeService,
                                  TSubmissionMapper submissionMapper,
                                  TAssignmentMapper assignmentMapper,
                                  AccessControlService accessControlService,
@@ -80,6 +79,8 @@ public class AiReportApiController {
                                  RuntimeConfigService runtimeConfigService,
                                  ObjectMapper objectMapper) {
         this.reportMapper = reportMapper;
+        this.callUsageMapper = callUsageMapper;
+        this.studentGradeService = studentGradeService;
         this.submissionMapper = submissionMapper;
         this.assignmentMapper = assignmentMapper;
         this.accessControlService = accessControlService;
@@ -264,35 +265,23 @@ public class AiReportApiController {
 
     @GetMapping("/my/{submissionId}")
     public ApiResponse<TAiReport> myReport(@PathVariable Long submissionId) {
-        AuthContext.requireStudent();
-        accessControlService.requireStudentOwnSubmission(submissionId);
-        // M02-04: If published, student always sees the exact reviewed/published AI report rather than an unreviewed rescore.
-        TAiReport publishedReport = publishedReportIfPresent(submissionId);
-        return ApiResponse.ok(publishedReport != null ? publishedReport : latestReport(submissionId));
+        TAiReport report = studentGradeService.bySubmission(submissionId).report();
+        if (report == null) throw BusinessException.notFound("已发布报告不可用");
+        return ApiResponse.ok(report);
     }
 
     @GetMapping("/token-quota")
+    @Transactional(readOnly = true)
     public ApiResponse<Map<String, Object>> tokenQuota() {
         AuthContext.requireTeacher();
-        List<TAiCallUsage> ledgerRows = callUsageMapper == null ? List.of() : callUsageMapper.selectList(null);
-        java.util.Set<Long> ledgerTaskIds = new java.util.HashSet<>();
-        long ledgerUsed = 0L;
-        for (TAiCallUsage usage : ledgerRows) {
-            if (usage.getTaskId() != null) {
-                ledgerTaskIds.add(usage.getTaskId());
-            }
-            if (isDeepSeekUsage(usage) && usage.getTotalTokens() != null) {
-                ledgerUsed += usage.getTotalTokens();
-            }
-        }
-        long legacyUsed = reportMapper.selectList(new LambdaQueryWrapper<TAiReport>()
-                        .isNotNull(TAiReport::getTokenUsage))
-                .stream()
-                .filter(report -> report.getTaskId() == null || !ledgerTaskIds.contains(report.getTaskId()))
-                .filter(this::isDeepSeekReport)
-                .mapToLong(report -> report.getTokenUsage() == null ? 0L : report.getTokenUsage())
+        long used = callUsageMapper.selectQuotaTotals().stream()
+                .filter(this::isDeepSeekQuotaGroup)
+                .mapToLong(TokenQuotaGroup::tokens)
+                .sum()
+                + reportMapper.selectLegacyQuotaTotals().stream()
+                .filter(this::isDeepSeekQuotaGroup)
+                .mapToLong(TokenQuotaGroup::tokens)
                 .sum();
-        long used = ledgerUsed + legacyUsed;
         long quota = Math.max(1L, runtimeConfigService.getLong("DEEPSEEK_TOKEN_QUOTA", deepSeekTokenQuota));
         long remaining = Math.max(0L, quota - used);
         BigDecimal percent = BigDecimal.valueOf(used)
@@ -310,6 +299,7 @@ public class AiReportApiController {
     }
 
     @GetMapping("/token-stats")
+    @Transactional(readOnly = true)
     public ApiResponse<Map<String, Object>> tokenStats() {
         AuthContext.requireTeacher();
         AuthUser current = AuthContext.get();
@@ -333,23 +323,23 @@ public class AiReportApiController {
         java.util.Set<Long> successTaskIds = new java.util.HashSet<>();
         Map<Long, Long> tokensByTask = new LinkedHashMap<>();
 
-        List<TAiCallUsage> ledgerRows = callUsageMapper == null
-                ? List.of()
-                : callUsageMapper.selectList(new LambdaQueryWrapper<TAiCallUsage>()
-                        .orderByDesc(TAiCallUsage::getCreatedAt));
-        java.util.Set<Long> ledgerTaskIds = new java.util.HashSet<>();
-        java.util.Set<Long> countedTaskIds = new java.util.HashSet<>();
+        List<TAiCallUsage> ledgerRows = callUsageMapper.selectList(new LambdaQueryWrapper<TAiCallUsage>()
+                .select(TAiCallUsage::getSubmissionId, TAiCallUsage::getTaskId, TAiCallUsage::getProvider,
+                        TAiCallUsage::getModelName, TAiCallUsage::getUsageSource, TAiCallUsage::getStatus,
+                        TAiCallUsage::getTotalTokens, TAiCallUsage::getPromptTokens, TAiCallUsage::getCompletionTokens,
+                        TAiCallUsage::getReasoningTokens, TAiCallUsage::getNonReasoningTokens,
+                        TAiCallUsage::getCachedPromptTokens, TAiCallUsage::getCacheMissTokens)
+                .orderByDesc(TAiCallUsage::getCreatedAt));
+        List<TAiReport> reports = reportMapper.selectLegacyTokenRows();
+        Set<Long> submissionIds = new HashSet<>();
+        ledgerRows.forEach(usage -> submissionIds.add(usage.getSubmissionId()));
+        reports.forEach(report -> submissionIds.add(report.getSubmissionId()));
+        submissionIds.remove(null);
+        Map<Long, TAssignment> visible = accessControlService.readableTokenSubmissions(current, submissionIds);
+        Set<Long> countedTaskIds = new HashSet<>();
         for (TAiCallUsage usage : ledgerRows) {
-            if (usage.getTaskId() != null) {
-                ledgerTaskIds.add(usage.getTaskId());
-            }
-            TSubmission submission = submissionMapper.selectById(usage.getSubmissionId());
-            if (submission == null) {
-                continue;
-            }
-            TAssignment assignment = assignmentMapper.selectById(submission.getAssignmentId());
-            if (!accessControlService.canReadAssignmentStats(current, assignment)
-                    || !accessControlService.canTeacherAccessSubmission(submission)) {
+            TAssignment assignment = visible.get(usage.getSubmissionId());
+            if (assignment == null) {
                 continue;
             }
             if ("reconciled_unknown".equalsIgnoreCase(usage.getUsageSource())) {
@@ -402,20 +392,9 @@ public class AiReportApiController {
             increment(byAssignment, assignment.getId(), tokens, assignmentMeta);
         }
 
-        List<TAiReport> reports = reportMapper.selectList(new LambdaQueryWrapper<TAiReport>()
-                .isNotNull(TAiReport::getTokenUsage)
-                .orderByDesc(TAiReport::getCreatedAt));
         for (TAiReport report : reports) {
-            if (report.getTaskId() != null && ledgerTaskIds.contains(report.getTaskId())) {
-                continue;
-            }
-            TSubmission submission = submissionMapper.selectById(report.getSubmissionId());
-            if (submission == null) {
-                continue;
-            }
-            TAssignment assignment = assignmentMapper.selectById(submission.getAssignmentId());
-            if (!accessControlService.canReadAssignmentStats(current, assignment)
-                    || !accessControlService.canTeacherAccessSubmission(submission)) {
+            TAssignment assignment = visible.get(report.getSubmissionId());
+            if (assignment == null) {
                 continue;
             }
             long tokens = report.getTokenUsage() == null ? 0L : report.getTokenUsage();
@@ -459,17 +438,14 @@ public class AiReportApiController {
         return ApiResponse.ok(payload);
     }
 
-    private boolean isDeepSeekUsage(TAiCallUsage usage) {
-        if (usage == null) {
+    private boolean isDeepSeekQuotaGroup(TokenQuotaGroup usage) {
+        if ("local".equalsIgnoreCase(usage.provider())) {
             return false;
         }
-        if ("local".equalsIgnoreCase(usage.getProvider())) {
-            return false;
-        }
-        if ("deepseek".equalsIgnoreCase(usage.getProvider())) {
+        if ("deepseek".equalsIgnoreCase(usage.provider())) {
             return true;
         }
-        String modelName = blankToUnknown(usage.getModelName());
+        String modelName = blankToUnknown(usage.modelName());
         return !isLocalModelName(modelName) && modelName.toLowerCase(Locale.ROOT).contains("deepseek");
     }
 
@@ -502,25 +478,6 @@ public class AiReportApiController {
             throw BusinessException.notFound("AI 报告不存在");
         }
         return report;
-    }
-
-    private TAiReport publishedReportIfPresent(Long submissionId) {
-        if (publishMapper == null || reviewMapper == null) {
-            return null;
-        }
-        TGradePublish publish = publishMapper.selectOne(new LambdaQueryWrapper<TGradePublish>()
-                .eq(TGradePublish::getSubmissionId, submissionId)
-                .eq(TGradePublish::getIsPublished, (byte) 1)
-                .last("limit 1"));
-        if (publish == null || publish.getReportId() == null) {
-            return null;
-        }
-        TTeacherReview review = reviewMapper.selectById(publish.getReportId());
-        if (review == null || review.getAiReportId() == null) {
-            return null;
-        }
-        TAiReport report = reportMapper.selectById(review.getAiReportId());
-        return report != null && submissionId.equals(report.getSubmissionId()) ? report : null;
     }
 
     private int nextRoundNo(Long submissionId) {
@@ -683,13 +640,6 @@ public class AiReportApiController {
 
     private String text(Object value) {
         return value == null ? "" : String.valueOf(value);
-    }
-
-    private boolean isDeepSeekReport(TAiReport report) {
-        String modelName = report.getModelName();
-        return modelName != null
-                && !isLocalModelName(modelName)
-                && modelName.toLowerCase(Locale.ROOT).contains("deepseek");
     }
 
     public record ManualReportRequest(BigDecimal totalScore,
