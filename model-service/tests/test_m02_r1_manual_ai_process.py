@@ -78,7 +78,7 @@ class M02R1ManualAiProcessTests(unittest.IsolatedAsyncioTestCase):
             "dimensions": [
                 {"name": "核心功能", "max_score": 50, "scoring_method": "ai_semantic", "criteria": "Java 功能"},
                 {"name": "代码质量", "max_score": 30, "scoring_method": "ai_semantic", "criteria": "代码规范"},
-                {"name": "AI过程性应用", "max_score": 20, "scoring_method": "ai_only", "criteria": "AI 协作记录"},
+                {"name": "AI过程性应用", "max_score": 20, "scoring_method": "manual", "criteria": "AI 协作记录"},
             ],
             "assignment_context": {"language": "java", "title": "Java OOP"},
         }
@@ -130,7 +130,7 @@ class M02R1ManualAiProcessTests(unittest.IsolatedAsyncioTestCase):
             "dimensions": [
                 {"name": "核心功能", "max_score": 65, "scoring_method": "ai_semantic"},
                 {"name": "系统交互性", "max_score": 15, "scoring_method": "manual"},
-                {"name": "AI过程性应用", "max_score": 20, "scoring_method": "ai_semantic"},
+                {"name": "AI过程性应用", "max_score": 20, "scoring_method": "manual"},
             ],
             "assignment_context": {"language": "java"},
         }
@@ -246,7 +246,7 @@ class M02R1ManualAiProcessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(68.0, res2["auto_score"])
         self.assertIsNone(res2["total_score"])
 
-        # Hard guard: direct call with prompt_kind="ai_process" is unconditionally rejected
+        # Hard guard: direct process calls cannot use a historical rubric containing manual dimensions
         with self.assertRaises(main.ModelCallError) as ctx:
             await main.score_with_openai_compatible(
                 req,

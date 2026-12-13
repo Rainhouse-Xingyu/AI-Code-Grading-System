@@ -10,6 +10,7 @@ import com.rainexis.backend.mapper.TAiReportMapper;
 import com.rainexis.backend.mapper.TGradePublishMapper;
 import com.rainexis.backend.mapper.TTeacherReviewMapper;
 import com.rainexis.backend.security.AuthContext;
+import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -65,14 +66,28 @@ public class StudentGradeService {
         }
         if (publish.getReportId() == null) return new PublishedGrade(submission, publish, null, null);
         TTeacherReview review = reviewMapper.selectById(publish.getReportId());
-        if (review != null && submission.getId().equals(review.getSubmissionId())) {
-            return new PublishedGrade(submission, publish, review, linkedReport(submission.getId(), review.getAiReportId()));
+        PublishedGrade reviewedGrade = null;
+        if (review != null && submission.getId().equals(review.getSubmissionId())
+                && existedAtPublication(review.getCreatedAt(), publish)) {
+            TAiReport reviewed = linkedReport(submission.getId(), review.getAiReportId());
+            if (reviewed == null || existedAtPublication(reviewed.getCreatedAt(), publish)) {
+                reviewedGrade = new PublishedGrade(submission, publish, review, reviewed);
+                // A legacy report and a newer review can share an ID, including in the same second.
+                boolean ambiguousBinding = !Objects.equals(submission.getCurrentReportId(), review.getAiReportId())
+                        && (Objects.equals(submission.getCurrentReportId(), publish.getReportId())
+                            || review.getCreatedAt().isEqual(publish.getPublishedAt()));
+                if (!ambiguousBinding) return reviewedGrade;
+            }
         }
-        // Older publication rows can point directly to the AI report.
         TAiReport legacy = linkedReport(submission.getId(), publish.getReportId());
-        if (legacy != null && (publish.getPublishedAt() == null || legacy.getCreatedAt() == null
-                || legacy.getCreatedAt().isAfter(publish.getPublishedAt()))) legacy = null;
-        return new PublishedGrade(submission, publish, null, legacy);
+        if (legacy != null && existedAtPublication(legacy.getCreatedAt(), publish)) {
+            return new PublishedGrade(submission, publish, null, legacy);
+        }
+        return reviewedGrade == null ? new PublishedGrade(submission, publish, null, null) : reviewedGrade;
+    }
+
+    private boolean existedAtPublication(LocalDateTime createdAt, TGradePublish publish) {
+        return createdAt != null && publish.getPublishedAt() != null && !createdAt.isAfter(publish.getPublishedAt());
     }
 
     private TAiReport linkedReport(Long submissionId, Long reportId) {

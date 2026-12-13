@@ -431,6 +431,16 @@ class ClassReleaseAndRubricTests {
         submissions.insert(submission);
         long submissionId = submission.getId();
 
+        String switchPath = "/api/v1/assignments/" + childId + "/enable-ai-process";
+        mvc.perform(patch(switchPath)).andExpect(status().isUnauthorized());
+        mvc.perform(patch(switchPath).header("Authorization", teacherA)).andExpect(status().isForbidden());
+        for (String other : List.of(studentA, teacherB)) {
+            mvc.perform(patch(switchPath).header("Authorization", other)
+                    .header("X-CSRF-Token", jwt.parse(other.substring(7)).csrfToken())).andExpect(status().isForbidden());
+        }
+        mvc.perform(patch(switchPath).header("Authorization", teacherA)
+                .header("X-CSRF-Token", jwt.parse(teacherA.substring(7)).csrfToken())).andExpect(status().isOk());
+
         mvc.perform(get("/api/v1/assignments").header("Authorization", teacherA)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data[?(@.id == " + childId + ")].teacherId").value((int) publisherId));
         mvc.perform(get("/api/v1/submissions").param("assignment_id", String.valueOf(childId)).header("Authorization", teacherA)).andExpect(status().isOk())
@@ -452,6 +462,14 @@ class ClassReleaseAndRubricTests {
         postJson("/api/v1/ai-reports/" + submissionId + "/manual", teacherA, Map.of("totalScore", 80, "dimensionScores", List.of(Map.of("name", "知识点 - 变量", "score", 80, "max_score", 100))));
         mvc.perform(get("/api/v1/ai-reports/" + submissionId).header("Authorization", teacherA)).andExpect(status().isOk());
         mvc.perform(get("/api/v1/ai-reports/" + submissionId).header("Authorization", teacherB)).andExpect(status().isForbidden());
+        for (String other : List.of(studentA, teacherB)) {
+            mvc.perform(get("/api/v1/ai-reports/" + submissionId).param("latestRound", "true")
+                    .header("Authorization", other)).andExpect(status().isForbidden());
+            mvc.perform(get("/api/v1/ai-reports/" + submissionId + "/history")
+                    .header("Authorization", other)).andExpect(status().isForbidden());
+        }
+        mvc.perform(get("/api/v1/ai-reports/my/" + submissionId).header("Authorization", studentA))
+                .andExpect(status().isNotFound());
         mvc.perform(put("/api/v1/teacher-reviews/" + submissionId).header("Authorization", teacherA).contentType(MediaType.APPLICATION_JSON)
                 .content(json.writeValueAsBytes(Map.of("finalScore", 81, "finalComment", "本班任课老师复核")))).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.teacherId").value((int) teacherId));
@@ -501,8 +519,7 @@ class ClassReleaseAndRubricTests {
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("data");
         assertThat(response.size()).isEqualTo(2);
         assertThat(response.get(1).path("pointScore").decimalValue()).isEqualByComparingTo("20");
-        // M02-R1 需求变更：AI过程性应用评分改由教师人工完成，因此强制归类为 manual。
-        assertThat(response.get(1).path("scoringMethod").asText()).isEqualTo("manual");
+        assertThat(response.get(1).path("scoringMethod").asText()).isEqualTo("ai_only");
         assertThat(json.readTree(response.get(1).path("scoreBandsJson").asText()).size()).isEqualTo(5);
         assertThat(items.selectCount(new LambdaQueryWrapper<TRubricTemplateItem>().eq(TRubricTemplateItem::getTemplateId, templateId))).isEqualTo(6);
     }
@@ -524,14 +541,17 @@ class ClassReleaseAndRubricTests {
         pending.setKeywordResultJson(json.writeValueAsString(result(List.of(Map.of("name", "知识点", "score", 40, "max_score", 60))))); reports.insert(pending);
         Map<String, Object> callback = new LinkedHashMap<>(result(List.of()));
         callback.put("source_llm_result", result(List.of(Map.of("name", "知识点", "score", 50, "max_score", 60, "comment", "Main.java 第3行：变量使用正确，边界处理扣10分。"), Map.of("name", "新技术", "score", 8, "max_score", 10))));
-        callback.put("ai_process_result", result(List.of(Map.of("name", "AI过程性应用", "score", 16, "max_score", 20))));
+        callback.put("stage_statuses", Map.of("ai_process", "success"));
+        callback.put("ai_process_result", result(List.of(Map.of("name", "AI过程性应用", "score", 16, "max_score", 20, "comment", "记录了对建议的核验"))));
         TAiTask done = scoring.handleCallback(task.getId(), "success", callback, null);
         assertThat(done.getStatus()).isEqualTo("success");
         TAiReport saved = reports.selectOne(new LambdaQueryWrapper<TAiReport>().eq(TAiReport::getTaskId, task.getId()));
-        // M02-R1 需求变更：AI过程性应用与系统交互性均为人工评分项，自动部分得分 50+8=58，规则不稀释语义分；人工项待评时总分为 null 且状态为 pending_manual。
+        // The source subtotal is reported independently; the process grade counts once in the overall automatic subtotal.
         assertThat(saved.getLlmScore()).isEqualByComparingTo("58");
-        assertThat(saved.getAiProcessStatus()).isEqualTo("skipped");
-        assertThat(saved.getAiProcessScore()).isNull();
+        assertThat(saved.getAiProcessStatus()).isEqualTo("success");
+        assertThat(saved.getAiProcessScore()).isEqualByComparingTo("16.00");
+        assertThat(json.readTree(saved.getSuggestion()).path("auto_score").decimalValue()).isEqualByComparingTo("74.00");
+        assertThat(json.readTree(saved.getSuggestion()).path("auto_max_score").decimalValue()).isEqualByComparingTo("90.00");
         assertThat(saved.getTotalScore()).isNull();
         // 空 file_tree 时 AST 证据会额外触发 review_required（优先级高于 pending_manual），同时 suggestion 中明确记录 manual_review_status=pending。
         assertThat(saved.getReportStatus()).isIn("pending_manual", "review_required");
@@ -543,8 +563,8 @@ class ClassReleaseAndRubricTests {
         assertThat(rows.get(0).path("scoring_method").asText()).isEqualTo("ai_semantic");
         assertThat(rows.get(1).path("score").decimalValue()).isEqualByComparingTo("8");
         assertThat(rows.get(1).path("rule_score").isNull()).isTrue();
-        assertThat(rows.get(2).path("manual_review_required").asBoolean()).isTrue();
-        assertThat(rows.get(2).path("score").isNull()).isTrue();
+        assertThat(rows.get(2).path("manual_review_required").asBoolean()).isFalse();
+        assertThat(rows.get(2).path("score").decimalValue()).isEqualByComparingTo("16.00");
         assertThat(rows.get(3).path("manual_review_required").asBoolean()).isTrue();
         assertThat(rows.get(3).path("score").isNull()).isTrue();
     }
@@ -595,6 +615,43 @@ class ClassReleaseAndRubricTests {
         assertThat(ai.path("max_score").decimalValue()).isEqualByComparingTo("25");
         assertThat(ai.path("scoring_bands").get(0).path("score_min").decimalValue()).isEqualByComparingTo("18.75");
         assertThat(ai.path("criteria").asText()).contains("18.75~21.25");
+    }
+
+    @Test void fullAndPartialSelectionRetainBaselineWeightsAndBandsWhenAiProcessChanges() throws Exception {
+        List<Map<String, Object>> base = List.of(
+                Map.of("dimensionName", "知识点", "pointName", "变量", "pointScore", 59.75),
+                Map.of("dimensionName", "AI过程性应用", "pointName", "核验", "pointScore", 20.25,
+                        "scoreBandsJson", "[{\"score_min\":12.25,\"score_max\":20.25,\"criteria\":\"有核验记录\"}]"),
+                Map.of("dimensionName", "新技术", "pointName", "应用", "pointScore", 10),
+                Map.of("dimensionName", "系统交互性", "pointName", "界面", "pointScore", 10));
+        for (boolean partial : List.of(false, true)) {
+            List<JsonNode> snapshots = new ArrayList<>();
+            for (String processMethod : List.of("manual", "ai_only")) {
+                List<Map<String, Object>> points = base.stream().map(LinkedHashMap::new).map(p -> (Map<String, Object>) p).toList();
+                points.get(1).put("scoringMethod", processMethod);
+                JsonNode template = postJson("/api/v1/rubric-templates", admin,
+                        Map.of("templateName", "分数基线" + partial + processMethod, "items", points));
+                List<Long> ids = new ArrayList<>();
+                template.path("items").forEach(item -> ids.add(item.path("id").asLong()));
+                if (partial) ids.remove(2);
+                JsonNode assignment = postJson("/api/v1/assignments", admin,
+                        Map.of("title", "分数对照", "published", false, "classNames", List.of(classA),
+                                "rubricTemplateId", template.path("id").asLong(), "selectedRubricItemIds", ids));
+                snapshots.add(json.readTree(assignment.path("normalizedRubricJson").asText()));
+            }
+            JsonNode oldRubric = snapshots.get(0), newRubric = snapshots.get(1);
+            assertThat(newRubric.path("total_score").asInt()).isEqualTo(100);
+            for (int i = 0; i < newRubric.path("dimensions").size(); i++) {
+                for (String key : List.of("weight", "max_score", "original_score", "scoring_bands")) {
+                    assertThat(newRubric.path("dimensions").get(i).path(key))
+                            .isEqualTo(oldRubric.path("dimensions").get(i).path(key));
+                }
+            }
+            assertThat(newRubric.path("dimensions").get(1).path("max_score").decimalValue())
+                    .isEqualByComparingTo(partial ? "22.50" : "20.25");
+            assertThat(newRubric.path("manual_max_score").decimalValue()).isEqualByComparingTo(partial ? "11.11" : "10.00");
+            assertThat(newRubric.path("auto_max_score").decimalValue()).isEqualByComparingTo(partial ? "88.89" : "90.00");
+        }
     }
 
     Map<String, Object> result(List<Map<String, Object>> scores) {

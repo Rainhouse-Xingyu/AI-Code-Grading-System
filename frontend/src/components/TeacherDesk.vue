@@ -768,6 +768,8 @@
                       <el-button size="small" type="primary" link @click="returnToCurrentReport">返回当前报告</el-button>
                     </template>
                   </el-alert>
+                  <el-alert v-if="regradingPublishedReport && !viewingHistoryReport" type="info" :closable="false"
+                    title="学生仍可查看上一次发布的成绩。当前轮次保存复核后，请单独确认重新发布。" />
                   <el-alert
                     v-for="(warn, idx) in reportRisks"
                     :key="idx"
@@ -801,11 +803,12 @@
                     </el-form-item>
                   </el-form>
                   <div class="review-primary-actions">
-                    <el-button :disabled="viewingHistoryReport" @click="saveReview">保存复核</el-button>
-                    <el-button type="primary" :disabled="viewingHistoryReport" @click="publishGrades()">{{ publishButtonText }}</el-button>
+                    <el-button :disabled="viewingHistoryReport || report.aiProcessStatus === 'failed'" @click="saveReview">保存复核</el-button>
+                    <el-button v-if="regradingPublishedReport" type="primary" :disabled="viewingHistoryReport || !savedReportReview" @click="republishReport">重新发布</el-button>
+                    <el-button v-else type="primary" :disabled="viewingHistoryReport || report.aiProcessStatus === 'failed'" @click="publishGrades()">{{ publishButtonText }}</el-button>
                   </div>
                   <div class="review-destructive-action destructive-zone">
-                    <span>已发布成绩需要修正时，可先撤回再编辑。</span>
+                    <span>撤回后学生暂时无法查看已发布成绩。</span>
                     <el-button type="danger" plain @click="retractGrades()">撤回成绩</el-button>
                   </div>
                 </aside>
@@ -834,8 +837,7 @@
                   <section v-if="referenceMaterials && (referenceMaterials.aiInteraction || (referenceMaterials.manualDimensions && referenceMaterials.manualDimensions.length))" class="review-reference-panel review-content-panel">
                     <div class="section-heading">
                       <div>
-                        <span class="module-kicker">MANUAL REFERENCE</span>
-                        <h3>AI 交互记录参考材料（仅作教师人工评分参考）</h3>
+                        <h3>AI 交互记录参考材料</h3>
                       </div>
                       <el-button v-if="selectedSubmission" size="small" plain @click="downloadSubmission(selectedSubmission)">下载学生原始提交包</el-button>
                     </div>
@@ -1222,8 +1224,8 @@
         </el-table-column>
         <el-table-column label="版本" width="88">
           <template #default="{ row }">
-            <el-tag :type="isHistoryReportReadOnly(row, selectedSubmissionRow?.currentReportId) ? 'info' : 'success'" size="small">
-              {{ isHistoryReportReadOnly(row, selectedSubmissionRow?.currentReportId) ? "历史只读" : "当前报告" }}
+            <el-tag :type="row.id === loadedReportId ? 'success' : 'info'" size="small">
+              {{ row.id === loadedReportId ? "当前查看轮次" : "历史只读" }}
             </el-tag>
           </template>
         </el-table-column>
@@ -1241,7 +1243,7 @@
         <el-table-column label="操作" width="96">
           <template #default="{ row }">
             <el-button link type="primary" @click="useHistoryReport(row)">
-              {{ isHistoryReportReadOnly(row, selectedSubmissionRow?.currentReportId) ? "只读查看" : "查看当前" }}
+              {{ row.id === loadedReportId ? "查看当前" : "只读查看" }}
             </el-button>
           </template>
         </el-table-column>
@@ -1353,7 +1355,7 @@
       </el-form>
       <template #footer><el-button @click="classReleaseVisible = false">取消</el-button><el-button type="primary" :loading="classReleaseSaving" @click="saveClassRelease">{{ classReleaseTarget?.parentAssignmentId ? '保存时间' : '发布本班作业' }}</el-button></template>
     </el-dialog>
-    <el-dialog v-model="assignmentDetailVisible" title="作业详情（只读）" width="900px">
+    <el-dialog v-model="assignmentDetailVisible" title="作业详情" width="900px">
       <template v-if="assignmentDetail">
         <h3>{{ assignmentDetail.title }}</h3>
         <el-alert v-if="assignmentDetail.teacherReleaseRequired" title="这是管理员统一发布的总任务，所有任课老师可查看。学生需要等待作业发布到本班后才能查看和提交。" type="info" :closable="false" />
@@ -1366,6 +1368,9 @@
           <el-descriptions-item label="迟交规则">{{ ({forbid:'禁止迟交', allow_mark:'允许迟交并标记', allow_penalty:'允许迟交并扣分'})[assignmentDetail.latePolicy] || '禁止迟交' }}{{ assignmentDetail.latePolicy === 'allow_penalty' ? `（扣 ${assignmentDetail.latePenaltyPercent || 0}%）` : '' }}</el-descriptions-item>
         </el-descriptions>
         <h4>本作业评分标准</h4>
+        <el-button v-if="canEnableAssignmentAiProcess" type="primary" plain @click="enableAssignmentAiProcess">
+          启用 AI 过程性应用自动评分
+        </el-button>
         <el-table :data="assignmentDetailRubric" border>
           <el-table-column prop="name" label="评分项" min-width="140" />
           <el-table-column prop="max_score" label="满分" width="80" />
@@ -1395,7 +1400,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import { ElMessage, ElMessageBox } from "element-plus";
 import { messageOf } from "../JS/api.js";
 import { assignmentClassNames, assignmentOptionLabel, availableAssignmentId, normalizedClassNames, languageLabel } from "../JS/assignment.js";
-import { computeBatchProgressSummary, computeScoreBreakdown, isHistoryReportReadOnly, isTaskActiveStatus, reportRiskWarnings, reportStatusMeta, stageStatusMeta, sumScores, taskStatusMeta, validateManualDimensionRows } from "../JS/score.js";
+import { computeBatchProgressSummary, computeScoreBreakdown, isTaskActiveStatus, reportRiskWarnings, reportStatusMeta, stageStatusMeta, sumScores, taskStatusMeta, validateManualDimensionRows } from "../JS/score.js";
 import { renderMarkdown } from "../JS/markdown.js";
 import "../CSS/teacher-workflow-pages.css";
 import MetricCard from "./MetricCard.vue";
@@ -1536,6 +1541,9 @@ const assignmentDetailRubric = computed(() => {
 const selectedSubmission = ref(null);
 const assignmentStats = ref(null);
 const report = ref(null);
+const loadedReportId = ref(null);
+const savedReportReview = ref(false);
+const viewingReviewHistory = ref(false);
 const referenceMaterials = ref(null);
 const rubric = ref(null);
 const rubricPreviewVisible = ref(false);
@@ -1666,7 +1674,11 @@ const selectedSubmissionRow = computed(() =>
   submissions.value.find((item) => item.id === selectedSubmission.value) || null
 );
 const viewingHistoryReport = computed(() =>
-  isHistoryReportReadOnly(report.value, selectedSubmissionRow.value?.currentReportId)
+  viewingReviewHistory.value || (!!report.value && report.value.id !== loadedReportId.value)
+);
+const regradingPublishedReport = computed(() =>
+  selectedSubmissionRow.value?.publishStatus === 1 && report.value?.current === false
+  && report.value?.id === loadedReportId.value
 );
 const reportRisks = computed(() => reportRiskWarnings(report.value, dimensionScores.value));
 const submissionOverview = computed(() => {
@@ -2204,6 +2216,31 @@ async function viewAssignment(row) {
     assignmentDetail.value = await props.api.get(`/api/v1/assignments/${row.id}`);
     assignmentDetailVisible.value = true;
   } catch (error) { ElMessage.error(messageOf(error)); }
+}
+
+const canEnableAssignmentAiProcess = computed(() => assignmentDetail.value?.id
+  && !assignmentDetail.value.teacherReleaseRequired
+  && assignmentDetailRubric.value.some(row =>
+    row.scoring_method === "manual"
+    && !String(row.name || "").includes("系统交互")
+    && /ai\s*过程|过程性应用|ai[_ ]process/i.test([row.name, row.criteria, row.description].join(" "))
+  )
+);
+
+async function enableAssignmentAiProcess() {
+  const assignmentId = assignmentDetail.value?.id;
+  if (!assignmentId) return;
+  try {
+    await ElMessageBox.confirm(
+      "启用后只影响之后发起的评分。已评分作业可发起完整重新评分，无需学生重传。已发布成绩在重新发布前继续有效。",
+      "切换 AI 过程性应用评分方式",
+      { type: "warning", confirmButtonText: "确认启用" }
+    );
+    assignmentDetail.value = await props.api.patch(`/api/v1/assignments/${assignmentId}/enable-ai-process`);
+    ElMessage.success("已启用 AI 过程性应用自动评分");
+  } catch (error) {
+    if (error !== "cancel" && error !== "close") ElMessage.error(messageOf(error));
+  }
 }
 
 async function publishAssignment() {
@@ -3106,12 +3143,18 @@ function stageDisplayName(stage) {
 async function loadReport(submissionId = selectedSubmission.value) {
   if (!submissionId) return;
   selectedSubmission.value = submissionId;
+  savedReportReview.value = false;
+  viewingReviewHistory.value = false;
   try {
+    const submission = submissions.value.find(row => row.id === submissionId);
+    const revisionQuery = submission?.publishStatus === 1 ? "?latestRound=true" : "";
     const [loadedReport, loadedRef] = await Promise.all([
-      props.api.get(`/api/v1/ai-reports/${submissionId}`),
+      props.api.get(`/api/v1/ai-reports/${submissionId}${revisionQuery}`),
       props.api.get(`/api/v1/ai-reports/${submissionId}/reference-materials`).catch(() => null)
     ]);
+    if (selectedSubmission.value !== submissionId) return;
     report.value = loadedReport;
+    loadedReportId.value = loadedReport.id;
     referenceMaterials.value = loadedRef;
     dimensionScores.value = enrichManualCriteria(
       parseDimensionScores(report.value.scoreDetailJson || report.value.scoreJson),
@@ -3182,7 +3225,13 @@ async function openReportCompare() {
 }
 
 function useHistoryReport(row) {
+  if (row.id === loadedReportId.value) {
+    returnToCurrentReport();
+    reportHistoryVisible.value = false;
+    return;
+  }
   report.value = row;
+  viewingReviewHistory.value = false;
   dimensionScores.value = parseDimensionScores(row.scoreDetailJson || row.scoreJson);
   finalScore.value = row.totalScore != null
     ? String(row.totalScore)
@@ -3211,6 +3260,7 @@ async function loadReviewHistory() {
 }
 
 function useReviewHistory(row) {
+  viewingReviewHistory.value = true;
   dimensionScores.value = parseDimensionScores(row.modifiedJson || report.value?.scoreDetailJson || report.value?.scoreJson);
   finalScore.value = String(row.finalScore ?? finalScore.value);
   reviewComment.value = row.finalComment || "";
@@ -3225,9 +3275,13 @@ function reportCommentFromHistory() {
 }
 
 async function loadExistingReview() {
-  if (!selectedSubmission.value) return;
+  const submissionId = selectedSubmission.value;
+  const reportId = loadedReportId.value;
+  if (!submissionId || !reportId) return;
   try {
-    const review = await props.api.get(`/api/v1/teacher-reviews/${selectedSubmission.value}`);
+    const review = await props.api.get(`/api/v1/teacher-reviews/${submissionId}?aiReportId=${reportId}`);
+    if (selectedSubmission.value !== submissionId || report.value?.id !== reportId || viewingReviewHistory.value) return;
+    savedReportReview.value = true;
     dimensionScores.value = parseDimensionScores(review.modifiedJson || report.value?.scoreDetailJson || report.value?.scoreJson);
     finalScore.value = String(review.finalScore ?? finalScore.value);
     reviewComment.value = review.finalComment || reviewComment.value;
@@ -3296,6 +3350,7 @@ async function saveReview() {
   const computedFinal = rows.length ? scoreBreakdown.value.finalScore : (finalScore.value || report.value.totalScore);
   try {
     await props.api.put(`/api/v1/teacher-reviews/${selectedSubmission.value}`, {
+      aiReportId: report.value.id,
       finalScore: computedFinal == null || computedFinal === "" ? null : Number(computedFinal),
       finalComment: reviewComment.value,
       modifiedJson: JSON.stringify(rows.map((row) => (
@@ -3310,6 +3365,23 @@ async function saveReview() {
     ElMessage.success("教师复核已保存");
   } catch (error) {
     ElMessage.error(messageOf(error));
+  }
+}
+
+async function republishReport() {
+  if (!regradingPublishedReport.value || viewingHistoryReport.value || !savedReportReview.value) return;
+  const submissionId = selectedSubmission.value;
+  const aiReportId = report.value.id;
+  try {
+    await ElMessageBox.confirm(`确认向学生发布第 ${report.value.roundNo} 轮已保存的复核成绩？学生看到的成绩将更新。`, "重新发布成绩", {
+      type: "warning", confirmButtonText: "确认重新发布", cancelButtonText: "取消"
+    });
+    await props.api.post("/api/v1/grade-publish/push", { submissionIds: [submissionId], aiReportId });
+    await refreshSubmissions();
+    await loadReport(submissionId);
+    ElMessage.success("成绩已重新发布");
+  } catch (error) {
+    if (error !== "cancel") ElMessage.error(messageOf(error));
   }
 }
 

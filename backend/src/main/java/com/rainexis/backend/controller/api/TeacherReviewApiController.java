@@ -38,6 +38,8 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
@@ -78,19 +80,47 @@ public class TeacherReviewApiController {
 
     /** 保存/更新教师复核结果（M02-R1: 严格校验人工评分范围、禁止未完成人工项保存、后端重算最终总分） */
     @PutMapping("/{submissionId}")
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public ApiResponse<TTeacherReview> save(@PathVariable Long submissionId, @RequestBody ReviewRequest request) {
         AuthContext.requireTeacher();
         accessControlService.requireTeacherSubmissionAccess(submissionId);
         TSubmission submission = lockSubmission(submissionId);
         TAssignment assignment = accessControlService.requireAssignmentAccess(submission.getAssignmentId());
         semesterService.requireActive(assignment.getSemesterId());
-        if ("published".equals(submission.getStatus()) || isPublished(submissionId)) {
-            throw BusinessException.conflict("成绩已发布，需撤回后才能修改复核");
+        TGradePublish publication = activePublication(submissionId);
+        boolean published = publication != null || "published".equals(submission.getStatus());
+        TAiReport report;
+        if (published) {
+            if (request.aiReportId() == null || request.aiReportId().equals(submission.getCurrentReportId())) {
+                throw BusinessException.conflict("成绩已发布，需撤回后才能修改复核");
+            }
+            report = reportMapper.latestRound(submissionId);
+            if (!Boolean.TRUE.equals(submission.getCurrent()) || publication == null
+                    || report == null || !request.aiReportId().equals(report.getId())
+                    || report.getCreatedAt() == null || publication.getPublishedAt() == null
+                    || report.getCreatedAt().isBefore(publication.getPublishedAt())
+                    || !report.hasCompletedAutomaticStages()) {
+                throw BusinessException.conflict("已发布成绩仅允许复核已完成自动评分的新一轮报告");
+            }
+            TTeacherReview publishedReview = publication.getReportId() == null ? null : reviewMapper.selectById(publication.getReportId());
+            Long pinnedReportId = publishedReview != null && submissionId.equals(publishedReview.getSubmissionId())
+                    && publishedReview.getCreatedAt() != null && !publishedReview.getCreatedAt().isAfter(publication.getPublishedAt())
+                    && !publication.getReportId().equals(submission.getCurrentReportId())
+                    ? publishedReview.getAiReportId() : publication.getReportId();
+            if (report.getId().equals(pinnedReportId)) {
+                throw BusinessException.conflict("已发布报告仅供查看");
+            }
+        } else {
+            report = reportForReview(submission);
         }
-        TAiReport report = reportForReview(submission);
         if (report == null) throw BusinessException.notFound("AI 报告不存在");
-        TTeacherReview previous = latestReview(submissionId);
+        if ("failed".equals(report.getAiProcessStatus())) {
+            throw BusinessException.conflict("请先重试失败的 AI 过程性应用评分");
+        }
+        if (request.aiReportId() != null && !request.aiReportId().equals(report.getId())) {
+            throw BusinessException.conflict("评分报告已更新，请刷新后复核");
+        }
+        TTeacherReview previous = latestReview(submissionId, report.getId());
         String normalizedModifiedJson = request.modifiedJson();
         BigDecimal finalScore;
         boolean hasNonEmptyModifiedRows = hasNonEmptyJsonArray(request.modifiedJson());
@@ -115,7 +145,7 @@ public class TeacherReviewApiController {
         }
         return ApiResponse.ok(persistReview(submission, report, finalScore, request.finalComment(),
                 normalizedModifiedJson, finalMarkdown(request.modifiedMarkdown(),
-                        previous == null ? null : previous.getModifiedMarkdown(), report.getReportMarkdown())));
+                        previous == null ? null : previous.getModifiedMarkdown(), report.getReportMarkdown()), published));
     }
 
     /** 批量采用已保存的评分；不覆盖人工复核，也不自动发布成绩。 */
@@ -189,7 +219,7 @@ public class TeacherReviewApiController {
             }
             String comment = request.finalComment() == null || request.finalComment().isBlank()
                     ? "已批量复核评分报告。" : request.finalComment().trim();
-            TTeacherReview review = persistReview(submission, report, score, comment, scores, report.getReportMarkdown());
+            TTeacherReview review = persistReview(submission, report, score, comment, scores, report.getReportMarkdown(), false);
             reviewed.add(new BatchReviewedItem(submission.getId(), review.getId(), score));
         }
         return ApiResponse.ok(new BatchReviewResult(reviewed, skipped));
@@ -204,7 +234,7 @@ public class TeacherReviewApiController {
     }
 
     private TTeacherReview persistReview(TSubmission submission, TAiReport report, BigDecimal finalScore,
-                                        String comment, String scores, String markdown) {
+                                        String comment, String scores, String markdown, boolean published) {
         TTeacherReview review = new TTeacherReview();
         review.setSubmissionId(submission.getId());
         review.setAiReportId(report.getId());
@@ -215,9 +245,11 @@ public class TeacherReviewApiController {
         review.setModifiedJson(scores);
         review.setModifiedMarkdown(markdown);
         reviewMapper.insert(review);
-        submission.setStatus("reviewed");
-        submission.setCurrentScore(finalScore);
-        submissionMapper.updateById(submission);
+        if (!published) {
+            submission.setStatus("reviewed");
+            submission.setCurrentScore(finalScore);
+            submissionMapper.updateById(submission);
+        }
         return review;
     }
 
@@ -386,10 +418,10 @@ public class TeacherReviewApiController {
 
     /** 获取教师对某提交的最新复核记录 */
     @GetMapping("/{submissionId}")
-    public ApiResponse<TTeacherReview> get(@PathVariable Long submissionId) {
+    public ApiResponse<TTeacherReview> get(@PathVariable Long submissionId, @RequestParam(required = false) Long aiReportId) {
         AuthContext.requireTeacher();
         accessControlService.requireTeacherSubmissionAccess(submissionId);
-        TTeacherReview review = latestReview(submissionId);
+        TTeacherReview review = latestReview(submissionId, aiReportId);
         if (review == null) {
             throw BusinessException.notFound("教师批改记录不存在");
         }
@@ -422,8 +454,13 @@ public class TeacherReviewApiController {
     }
 
     private TTeacherReview latestReview(Long submissionId) {
+        return latestReview(submissionId, null);
+    }
+
+    private TTeacherReview latestReview(Long submissionId, Long reportId) {
         return reviewMapper.selectOne(new LambdaQueryWrapper<TTeacherReview>()
                 .eq(TTeacherReview::getSubmissionId, submissionId)
+                .eq(reportId != null, TTeacherReview::getAiReportId, reportId)
                 .orderByDesc(TTeacherReview::getCreatedAt)
                 .orderByDesc(TTeacherReview::getId)
                 .last("limit 1"));
@@ -456,11 +493,15 @@ public class TeacherReviewApiController {
     }
 
     private boolean isPublished(Long submissionId) {
-        TGradePublish publish = publishMapper.selectOne(new LambdaQueryWrapper<TGradePublish>()
+        return activePublication(submissionId) != null;
+    }
+
+    private TGradePublish activePublication(Long submissionId) {
+        return publishMapper.selectOne(new LambdaQueryWrapper<TGradePublish>()
                 .eq(TGradePublish::getSubmissionId, submissionId)
                 .eq(TGradePublish::getIsPublished, (byte) 1)
+                .orderByDesc(TGradePublish::getPublishedAt, TGradePublish::getId)
                 .last("limit 1"));
-        return publish != null;
     }
 
     private String finalMarkdown(String requested, String existing, String fallback) {
@@ -473,7 +514,11 @@ public class TeacherReviewApiController {
         return fallback;
     }
 
-    public record ReviewRequest(BigDecimal finalScore, String finalComment, String modifiedJson, String modifiedMarkdown) {
+    public record ReviewRequest(BigDecimal finalScore, String finalComment, String modifiedJson, String modifiedMarkdown,
+                                Long aiReportId) {
+        public ReviewRequest(BigDecimal finalScore, String finalComment, String modifiedJson, String modifiedMarkdown) {
+            this(finalScore, finalComment, modifiedJson, modifiedMarkdown, null);
+        }
     }
 
     public record BatchReviewRequest(Long assignmentId, List<Long> submissionIds, String finalComment) {}

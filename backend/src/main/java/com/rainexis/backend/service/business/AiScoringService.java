@@ -101,6 +101,7 @@ public class AiScoringService {
     public static final String STAGE_AST_EVIDENCE = "ast_evidence";
     public static final String STAGE_SOURCE_LLM = "source_llm";
     public static final String STAGE_AI_PROCESS = "ai_process";
+    private static final String PHASE_AI_PROCESS_CALLING = "ai_process_llm_calling";
     public static final String RETRY_MODE_FAILED_STAGES = "failed_stages";
     public static final String RETRY_MODE_FULL = "full";
     private static final int PROMPT_FULL_CODE_CHAR_LIMIT = 8000;
@@ -293,6 +294,11 @@ public class AiScoringService {
                 } else {
                     mode = isPartialOrFailed ? RETRY_MODE_FAILED_STAGES : RETRY_MODE_FULL;
                 }
+                if (RETRY_MODE_FAILED_STAGES.equals(mode)) {
+                    TAiTask previous = taskMapper.selectOne(new LambdaQueryWrapper<TAiTask>()
+                            .eq(TAiTask::getSubmissionId, submissionId).orderByDesc(TAiTask::getId).last("LIMIT 1"));
+                    if (previous != null && rubricChanged(previous)) mode = RETRY_MODE_FULL;
+                }
                 int latestRound = maxRoundNo(submissionId);
                 int roundNo = RETRY_MODE_FAILED_STAGES.equals(mode) && latestRound > 0 ? latestRound : latestRound + 1;
 
@@ -393,6 +399,9 @@ public class AiScoringService {
                 }
                 targetTaskId = newTask.getId();
             } else {
+                if (rubricChanged(fresh)) {
+                    throw BusinessException.conflict("评分方式已更新，请发起完整重新评分以保留历史报告");
+                }
                 if (!TASK_FAILED.equals(fresh.getStatus())) {
                     throw BusinessException.conflict("仅失败任务可重试");
                 }
@@ -612,22 +621,22 @@ public class AiScoringService {
             }
             structure.setStructureJson(withRuleEvidence(structure.getStructureJson(), state.keywordResult() == null ? Map.of() : state.keywordResult()));
 
-            // M02-R1: AI 过程性应用评分已改由教师人工完成，新任务恒跳过自动模型/静态评分（0 次 AI 过程模型调用），仅保留交互记录只读参考。
-            BigDecimal aiMax = aiProcessMaxScore(rubric.getRubricJson());
-            if (aiMax.compareTo(BigDecimal.ZERO) <= 0) {
-                state.aiProcessResult(aiProcessNotConfiguredResult());
-            } else {
-                state.aiProcessResult(aiProcessManualSkippedResult(structure.getStructureJson(), rubric.getRubricJson()));
+            String aiRubricJson = autoAiProcessRubricJson(rubric.getRubricJson());
+            boolean autoAiProcess = !rubricDimensions(aiRubricJson).isEmpty();
+            if (!autoAiProcess) {
+                skipAiProcess(state, structure.getStructureJson(), rubric.getRubricJson());
+            } else if (!SCORING_SUCCESS.equals(state.aiProcessStatus())) {
+                state.aiProcessStatus(SCORING_PENDING);
+                state.aiProcessResult(null);
+                state.aiProcessError(null);
             }
-            state.aiProcessStatus(SCORING_SKIPPED);
-            state.aiProcessError(null);
 
             List<String> targetStages = computePendingTargetStages(state, scopeReview);
             task.setTargetStages(String.join(",", targetStages));
             taskMapper.updateById(task);
             persistStageResults(task, state, null);
 
-            if (queueEnabled() && !scopeReview && targetStages.contains(STAGE_SOURCE_LLM)) {
+            if (queueEnabled() && !scopeReview && (targetStages.contains(STAGE_SOURCE_LLM) || targetStages.contains(STAGE_AI_PROCESS))) {
                 TAiReport partialReport = saveCombinedReport(task, state);
                 updateSubmissionAfterCombinedScoring(submission, partialReport);
                 if (isCancelled(task)) {
@@ -658,6 +667,25 @@ public class AiScoringService {
                     state.llmStatus(SCORING_FAILED);
                     state.llmError(llmEx.getMessage());
                     log(task, "ERROR", "大模型评分失败: " + llmEx.getMessage(), task.getModelName(), durationMs(task));
+                }
+            }
+            if (!isCancelled(task) && targetStages.contains(STAGE_AI_PROCESS)) {
+                try {
+                    if (!hasText(evidenceUrl)) {
+                        throw new BusinessException(503, "未配置 AI 过程性应用评分服务");
+                    }
+                    String response = webClient.post().uri(evidenceUrl.replaceAll("/+$", "") + "/score")
+                            .bodyValue(Map.of("code_json", objectMapper.readValue(structure.getStructureJson(), Map.class),
+                                    "rubric_json", objectMapper.readValue(aiRubricJson, Map.class),
+                                    "target_stages", List.of(STAGE_AI_PROCESS)))
+                            .retrieve().bodyToMono(String.class)
+                            .block(Duration.ofSeconds(maxTaskDurationSeconds()));
+                    Map<String, Object> result = objectMapper.readValue(response, new TypeReference<>() {});
+                    persistCallbackCallUsages(task, result);
+                    applyAiProcessResult(state, result, aiRubricJson);
+                } catch (Exception ex) {
+                    state.aiProcessStatus(SCORING_FAILED);
+                    state.aiProcessError(sanitizeLogText(ex.getMessage()));
                 }
             }
             if (isCancelled(task)) {
@@ -871,6 +899,9 @@ public class AiScoringService {
                 TRubric rubric = activeRubric(task.getAssignmentId());
                 String sourceRubricJson = sourceRubricJson(rubric.getRubricJson());
                 CombinedScoringState state = restoreCombinedState(task);
+                if (hasText(task.getRubricHash()) && !task.getRubricHash().equals(computeRubricHash(rubric.getRubricJson()))) {
+                    throw BusinessException.conflict("评分标准已更新，请完整重新评分");
+                }
                 String activeRubricHash = hasText(task.getRubricHash()) ? task.getRubricHash() : computeRubricHash(rubric.getRubricJson());
                 task.setRubricHash(activeRubricHash);
                 state.rubricHash(activeRubricHash);
@@ -973,15 +1004,12 @@ public class AiScoringService {
                     logFallbackReason(task, sourceResult.containsKey("fallback_reason") ? sourceResult : result, persistedModelName(sourceResult));
                 }
 
-                // 3) AI Process stage (M02-R1: AI过程性应用评分改由教师人工完成，新回调恒为 skipped，禁止写入模型/静态自动得分)
-                BigDecimal callbackAiMax = aiProcessMaxScore(rubric.getRubricJson());
-                if (callbackAiMax.compareTo(BigDecimal.ZERO) <= 0) {
-                    state.aiProcessResult(aiProcessNotConfiguredResult());
+                String aiRubricJson = autoAiProcessRubricJson(rubric.getRubricJson());
+                if (rubricDimensions(aiRubricJson).isEmpty()) {
+                    skipAiProcess(state, rawStructureJsonForCallback, rubric.getRubricJson());
                 } else {
-                    state.aiProcessResult(aiProcessManualSkippedResult(rawStructureJsonForCallback, rubric.getRubricJson()));
+                    applyAiProcessResult(state, result, aiRubricJson);
                 }
-                state.aiProcessStatus(SCORING_SKIPPED);
-                state.aiProcessError(null);
 
                 // Ensure AST evidence is populated if absent
                 if (submission != null) {
@@ -2080,24 +2108,35 @@ public class AiScoringService {
         return result;
     }
 
-    private void validateAiProcessResult(Map<String, Object> result, String rubricJson) throws Exception {
-        BigDecimal total = parseStrictDecimal(result.getOrDefault("total_score", 0), "ai_process.total_score");
-        BigDecimal max = aiProcessMaxScore(rubricJson);
-        if (total.compareTo(BigDecimal.ZERO) < 0 || total.compareTo(max) > 0) {
-            throw BusinessException.badRequest("[INVALID_SCORE] AI过程性应用分数超出范围");
-        }
-        if (!(result.get("dimension_scores") instanceof List<?> dimensions)
-                || (max.compareTo(BigDecimal.ZERO) > 0 && dimensions.isEmpty())) {
-            throw BusinessException.badRequest("[INCOMPLETE_DIMENSIONS] AI过程性应用返回缺少 dimension_scores");
-        }
-        for (Object item : dimensions) {
-            if (!(item instanceof Map<?, ?> row)) {
-                throw BusinessException.badRequest("[INVALID_SCORE] AI过程性应用 dimension_scores 元素无效");
-            }
-            BigDecimal score = parseStrictDecimal(row.get("score"), "ai_process.score");
-            if (score.compareTo(BigDecimal.ZERO) < 0 || score.compareTo(max) > 0) {
-                throw BusinessException.badRequest("[INVALID_SCORE] AI过程性应用维度分值超出范围");
-            }
+    private String autoAiProcessRubricJson(String rubricJson) throws Exception {
+        Map<String, Object> rubric = objectMapper.readValue(rubricJson, new TypeReference<>() {});
+        rubric.put("dimensions", rubricDimensions(rubricJson).stream()
+                .filter(this::isAiProcessDimension).filter(d -> !isManualReviewDimension(d)).toList());
+        return objectMapper.writeValueAsString(rubric);
+    }
+
+    private void skipAiProcess(CombinedScoringState state, String structureJson, String rubricJson) throws Exception {
+        state.aiProcessResult(aiProcessMaxScore(rubricJson).signum() > 0
+                ? aiProcessManualSkippedResult(structureJson, rubricJson) : aiProcessNotConfiguredResult());
+        state.aiProcessStatus(SCORING_SKIPPED);
+        state.aiProcessError(null);
+    }
+
+    private void applyAiProcessResult(CombinedScoringState state, Map<String, Object> payload, String aiRubricJson) throws Exception {
+        Map<String, Object> stages = ScoringScopeService.map(payload.get("stages"));
+        Map<String, Object> stage = ScoringScopeService.map(stages.get(STAGE_AI_PROCESS));
+        String status = stageStatusFromCallback(stages, ScoringScopeService.map(payload.get("stage_statuses")), STAGE_AI_PROCESS);
+        Map<String, Object> result = new LinkedHashMap<>(ScoringScopeService.map(payload.get("ai_process_result")));
+        if (SCORING_SUCCESS.equals(status)) {
+            validateResult(result, aiRubricJson);
+            state.aiProcessResult(result);
+            state.aiProcessStatus(SCORING_SUCCESS);
+            state.aiProcessError(null);
+        } else if (!SCORING_SUCCESS.equals(state.aiProcessStatus())) {
+            state.aiProcessResult(result.isEmpty() ? null : result);
+            state.aiProcessStatus(SCORING_FAILED);
+            Object reason = stage.get("error_message");
+            state.aiProcessError(reason == null ? "AI 过程性应用评分未完成" : sanitizeLogText(String.valueOf(reason)));
         }
     }
 
@@ -2193,9 +2232,13 @@ public class AiScoringService {
 
     private TAiReport saveCombinedReport(TAiTask task, CombinedScoringState state, Map<String, Object> callbackPayload) throws Exception {
         TRubric rubric = activeRubric(task.getAssignmentId());
+        if (hasText(state.rubricHash()) && !state.rubricHash().equals(computeRubricHash(rubric.getRubricJson()))) {
+            throw BusinessException.conflict("评分标准已更新，请完整重新评分");
+        }
         List<Map<String, Object>> sourceDimensions = rubricDimensions(sourceRubricJson(rubric.getRubricJson()));
         List<Map<String, Object>> manualDimensions = manualReviewDimensions(rubric.getRubricJson());
-        BigDecimal autoMaxScore = maxScoreOf(sourceDimensions).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal autoMaxScore = maxScoreOf(sourceDimensions).add(maxScoreOf(rubricDimensions(autoAiProcessRubricJson(rubric.getRubricJson()))))
+                .setScale(2, RoundingMode.HALF_UP);
         BigDecimal manualMaxScore = maxScoreOf(manualDimensions).setScale(2, RoundingMode.HALF_UP);
         BigDecimal llmScore = SCORING_SUCCESS.equals(state.llmStatus()) ? resultScore(state.llmResult()) : null;
         BigDecimal aiProcessScore = (SCORING_SUCCESS.equals(state.aiProcessStatus())
@@ -2247,7 +2290,8 @@ public class AiScoringService {
         scoreDetails.put("llm_score", llmScore == null ? "" : llmScore);
         scoreDetails.put("keyword_score", "");
         scoreDetails.put("ai_process_score", aiProcessScore == null ? "" : aiProcessScore);
-        scoreDetails.put("auto_score", sourceSemantic == null ? "" : sourceSemantic);
+        scoreDetails.put("auto_score", sourceSemantic == null && aiProcessScore == null ? ""
+                : (sourceSemantic == null ? BigDecimal.ZERO : sourceSemantic).add(aiProcessScore == null ? BigDecimal.ZERO : aiProcessScore));
         scoreDetails.put("auto_max_score", autoMaxScore);
         scoreDetails.put("manual_score", manualScore == null ? "" : manualScore);
         scoreDetails.put("manual_max_score", manualMaxScore);
@@ -2472,7 +2516,8 @@ public class AiScoringService {
         for (Map<String, Object> dimension : manualDimensions) {
             manualNames.add(String.valueOf(dimension.getOrDefault("name", "")).trim());
         }
-        for (Map<String, Object> item : dimensionList(state.aiProcessResult())) {
+        for (Map<String, Object> item : SCORING_SUCCESS.equals(state.aiProcessStatus())
+                ? dimensionList(state.aiProcessResult()) : List.<Map<String, Object>>of()) {
             String name = String.valueOf(item.getOrDefault("name", "")).trim();
             if (manualNames.contains(name)) {
                 continue;
@@ -2480,7 +2525,7 @@ public class AiScoringService {
             Map<String, Object> row = new LinkedHashMap<>(item);
             row.put("ai_process_score", decimal(item.getOrDefault("score", 0)));
             row.put("scoring_method", RubricScoringPolicy.AI);
-            row.putIfAbsent("comment", "AI过程性应用历史自动评分结果。");
+            row.putIfAbsent("comment", "AI过程性应用自动评分结果。");
             merged.add(row);
         }
         for (Map<String, Object> dimension : manualDimensions) {
@@ -2588,7 +2633,7 @@ public class AiScoringService {
         builder.append("## 大模型评分结果\n\n");
         builder.append(state.llmResult() == null ? "大模型评分尚无可展示结果。\n\n" : state.llmResult().getOrDefault("report_markdown", "").toString()).append("\n\n");
         builder.append(state.keywordResult() == null ? "## 语言与 AST 规则证据\n\n规则证据暂不可用，请结合源码复核；不影响语义分数。\n" : state.keywordResult().getOrDefault("report_markdown", "").toString()).append("\n\n");
-        builder.append("## AI过程性应用（参考材料）\n\n");
+        builder.append("## AI过程性应用\n\n");
         builder.append(state.aiProcessResult() == null ? "AI过程性应用评分由教师人工完成。\n" : state.aiProcessResult().getOrDefault("report_markdown", "").toString()).append("\n");
         if (!manualDimensions.isEmpty()) {
             builder.append("\n## 教师人工评分项\n\n");
@@ -3426,7 +3471,7 @@ public class AiScoringService {
             // M04-00 #5: If a late-arriving actual usage arrives for (taskId, execId), reconcile any uncertain placeholder
             // row so the same call is NEVER double-counted as an unresolved unknown spend.
             if ("actual".equalsIgnoreCase(entity.getUsageSource()) && !execId.isBlank()) {
-                reconcileUncertainPlaceholderUsage(task.getId(), execId);
+                reconcileUncertainPlaceholderUsage(task.getId(), execId, stage);
             }
         }
     }
@@ -3463,7 +3508,7 @@ public class AiScoringService {
     }
 
     /** M04-00 #5: 当同一 (task_id, execution_id) 的迟到真实用量入账后，自动核销此前生成的 unknown_interrupted 占位行，防止重复计费或虚高未知计数 */
-    private void reconcileUncertainPlaceholderUsage(Long taskId, String execId) {
+    private void reconcileUncertainPlaceholderUsage(Long taskId, String execId, String stage) {
         if (callUsageMapper == null || taskId == null || !hasText(execId)) {
             return;
         }
@@ -3472,6 +3517,7 @@ public class AiScoringService {
         try {
             callUsageMapper.update(null, new LambdaUpdateWrapper<TAiCallUsage>()
                     .eq(TAiCallUsage::getIdempotencyKey, uncertainKey)
+                    .eq(TAiCallUsage::getStage, stage)
                     .eq(TAiCallUsage::getUsageSource, "unknown")
                     .set(TAiCallUsage::getStatus, "reconciled")
                     .set(TAiCallUsage::getUsageSource, "reconciled_unknown")
@@ -3489,10 +3535,6 @@ public class AiScoringService {
         }
         if (callUsage == null || callUsage.isEmpty()) {
             return Map.of("recorded", false, "reason", "empty_usage");
-        }
-        String stage = textOrEmpty(callUsage.getOrDefault("stage", "source"));
-        if ("ai_process".equalsIgnoreCase(stage)) {
-            return Map.of("recorded", false, "reason", "skipped_manual_policy");
         }
         Map<String, Object> wrapper = new LinkedHashMap<>();
         wrapper.put("execution_id", executionId);
@@ -3944,6 +3986,11 @@ public class AiScoringService {
         return SCORING_SUCCESS.equals(status);
     }
 
+    private boolean rubricChanged(TAiTask task) {
+        return hasText(task.getRubricHash())
+                && !task.getRubricHash().equals(computeRubricHash(activeRubric(task.getAssignmentId()).getRubricJson()));
+    }
+
     private String computeRubricHash(String rubricJson) {
         if (rubricJson == null || rubricJson.isBlank()) {
             return "";
@@ -4127,14 +4174,16 @@ public class AiScoringService {
     }
 
     private boolean isValidAiProcessStageForReuse(Map<String, Object> ai, String status, String fullRubricJson) {
-        if (SCORING_SKIPPED.equals(status)) {
-            return true;
-        }
-        if (ai == null || isFallbackResult(ai) || Boolean.TRUE.equals(ai.get("review_required"))) {
-            return false;
-        }
         try {
-            validateAiProcessResult(ai, fullRubricJson);
+            String aiRubricJson = autoAiProcessRubricJson(fullRubricJson);
+            if (SCORING_SKIPPED.equals(status)) {
+                return rubricDimensions(aiRubricJson).isEmpty();
+            }
+            if (!SCORING_SUCCESS.equals(status) || ai == null || isFallbackResult(ai)
+                    || Boolean.TRUE.equals(ai.get("review_required")) || rubricDimensions(aiRubricJson).isEmpty()) {
+                return false;
+            }
+            validateResult(new LinkedHashMap<>(ai), aiRubricJson);
             return true;
         } catch (Exception ex) {
             return false;
@@ -4165,7 +4214,9 @@ public class AiScoringService {
         if (!scopeReview && !isStageDone(state.llmStatus()) && !SCORING_REVIEW_REQUIRED.equals(state.llmStatus())) {
             targets.add(STAGE_SOURCE_LLM);
         }
-        // M02-R1: AI 过程性应用评分改由教师人工完成，新任务和重试均不再调度 ai_process 自动模型阶段。
+        if (!scopeReview && !isStageDone(state.aiProcessStatus())) {
+            targets.add(STAGE_AI_PROCESS);
+        }
         return targets;
     }
 
@@ -4713,9 +4764,24 @@ public class AiScoringService {
                 && !leaseVersion.equals(task.getLeaseVersion())) {
             return new StageCheckpointResult(false, false, true, "ignored_stale_lease");
         }
-        // M02-R1 guard: never accept auto-scored ai_process stage checkpoints
         if (STAGE_AI_PROCESS.equals(stage)) {
-            return new StageCheckpointResult(true, false, false, "skipped_manual_policy");
+            try {
+                String rubricJson = activeRubric(task.getAssignmentId()).getRubricJson();
+                String aiRubricJson = autoAiProcessRubricJson(rubricJson);
+                if (rubricDimensions(aiRubricJson).isEmpty()
+                        || (hasText(task.getRubricHash()) && !task.getRubricHash().equals(computeRubricHash(rubricJson)))) {
+                    return new StageCheckpointResult(false, false, true, "ignored_incompatible_rubric");
+                }
+                if (SCORING_SUCCESS.equals(stageStatus)) {
+                    if (stageResult == null) throw BusinessException.badRequest("AI 过程评分检查点缺少结果");
+                    stageResult = new LinkedHashMap<>(stageResult);
+                    validateResult(stageResult, aiRubricJson);
+                }
+            } catch (BusinessException ex) {
+                throw ex;
+            } catch (Exception ex) {
+                throw BusinessException.badRequest("AI 过程评分检查点与评分标准不一致");
+            }
         }
         if (stageResultMapper != null && hasText(stage)) {
             if (!hasText(task.getRubricHash()) || !hasText(task.getSourceHash()) || !hasText(task.getScopeId())) {
@@ -4751,7 +4817,7 @@ public class AiScoringService {
             snap.rubricHash(task.getRubricHash());
             snap.sourceHash(task.getSourceHash());
             snap.scopeId(task.getScopeId());
-            BigDecimal stageScore = (STAGE_SOURCE_LLM.equals(stage) && SCORING_SUCCESS.equals(stageStatus) && stageResult != null)
+            BigDecimal stageScore = ((STAGE_SOURCE_LLM.equals(stage) || STAGE_AI_PROCESS.equals(stage)) && SCORING_SUCCESS.equals(stageStatus) && stageResult != null)
                     ? resultScore(stageResult) : null;
             String modelName = stageResult == null ? task.getModelName() : persistedModelName(stageResult);
             upsertStageResult(task, stage, stageStatus, executionId, modelName, errorCode, errorMessage,
@@ -5018,7 +5084,7 @@ public class AiScoringService {
                 finalizedFromStages++;
                 continue;
             }
-            boolean llmInFlight = "llm_calling".equals(task.getCurrentPhase());
+            boolean llmInFlight = "llm_calling".equals(task.getCurrentPhase()) || PHASE_AI_PROCESS_CALLING.equals(task.getCurrentPhase());
             if (llmInFlight) {
                 recordUncertainExternalCallUsage(task);
             }
@@ -5511,7 +5577,7 @@ public class AiScoringService {
         row.setAssignmentId(task.getAssignmentId());
         row.setIdempotencyKey(key);
         row.setAttemptIndex(0);
-        row.setStage("source");
+        row.setStage(PHASE_AI_PROCESS_CALLING.equals(task.getCurrentPhase()) ? STAGE_AI_PROCESS : "source");
         row.setProvider(aiProvider());
         row.setRequestedModel(truncateModelName(task.getModelName()));
         row.setModelName(truncateModelName(task.getModelName()));
@@ -5606,9 +5672,11 @@ public class AiScoringService {
                 state.keywordResult(ev);
                 state.keywordStatus(Boolean.TRUE.equals(ev.get("review_required")) ? SCORING_REVIEW_REQUIRED : SCORING_SUCCESS);
             }
-            BigDecimal aiMax = aiProcessMaxScore(rubric.getRubricJson());
-            state.aiProcessResult(aiMax.compareTo(BigDecimal.ZERO) <= 0 ? aiProcessNotConfiguredResult() : aiProcessManualSkippedResult(st.getStructureJson(), rubric.getRubricJson()));
-            state.aiProcessStatus(SCORING_SKIPPED);
+            if (rubricDimensions(autoAiProcessRubricJson(rubric.getRubricJson())).isEmpty()) {
+                skipAiProcess(state, st.getStructureJson(), rubric.getRubricJson());
+            } else if (!SCORING_SUCCESS.equals(state.aiProcessStatus())) {
+                return false;
+            }
             persistStageResults(task, state, null);
             TAiReport report = saveCombinedReport(task, state, null);
             applyTaskTokenSummary(task, state.llmResult(), state, report);

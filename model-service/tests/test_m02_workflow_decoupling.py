@@ -82,11 +82,11 @@ def base_cfg(**overrides) -> dict:
 
 def build_request(*, valid_ai: bool = True, corrupted_ai: bool = False, submitted_ai: bool = True,
                   target_stages: list[str] | None = None, existing_stages: dict | None = None,
-                  round_no: int = 1) -> main.ScoreRequest:
+                  round_no: int = 1, process_method: str = "manual") -> main.ScoreRequest:
     rubric = {
         "dimensions": [
             {"dimension_id": "d_src", "name": "基础语法", "max_score": 80, "criteria": "Java 类与方法定义", "scoring_method": "ai_semantic"},
-            {"dimension_id": "d_ai", "name": "AI过程性应用", "max_score": 20, "criteria": "合理使用 AI 工具", "scoring_method": "ai_semantic"},
+            {"dimension_id": "d_ai", "name": "AI过程性应用", "max_score": 20, "criteria": "合理使用 AI 工具", "scoring_method": process_method},
         ],
         "assignment_context": {"language": "java", "title": "Java OOP"},
     }
@@ -100,7 +100,7 @@ def build_request(*, valid_ai: bool = True, corrupted_ai: bool = False, submitte
                 "total_json_files": 1,
                 "valid_json_files": 1,
                 "message_count": 4,
-                "files": [{"path": "chat.json", "messages": [{"role": "user", "content": "如何优化循环"}, {"role": "assistant", "content": "使用增强for"}]}],
+                "files": [{"path": "chat.json", "valid_json": True, "conversation_preview": [{"role": "user", "content": "如何优化循环"}, {"role": "assistant", "content": "使用增强for"}]}],
             }
     code = ensure_scope({
         "declared_language": "java",
@@ -119,6 +119,97 @@ def build_request(*, valid_ai: bool = True, corrupted_ai: bool = False, submitte
 
 
 class M02WorkflowDecouplingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_auto_process_stage_and_failed_stage_retry(self) -> None:
+        request = build_request(process_method="ai_only")
+        token = main.SCORING_CONFIG.set(base_cfg(max_task_requests=2))
+        try:
+            with patch.object(main, "http_post", new=AsyncMock(side_effect=[
+                ok_source_response(), ok_ai_process_response(score=25),
+            ])) as call:
+                failed = await main.score_configured(request)
+            self.assertEqual(2, call.await_count)
+            self.assertEqual("success", failed["stage_statuses"]["source_llm"])
+            self.assertEqual("failed", failed["stage_statuses"]["ai_process"])
+            self.assertIsNone(failed["total_score"])
+            self.assertIsNone(failed["ai_process_result"]["total_score"])
+            retry = request.model_copy(update={
+                "target_stages": ["ai_process"],
+                "existing_stages": {"source_llm": failed["stages"]["source_llm"]},
+            })
+            with patch.object(main, "http_post", new=AsyncMock(return_value=ok_ai_process_response())) as call:
+                completed = await main.score_configured(retry)
+            self.assertEqual(1, call.await_count)
+            self.assertEqual("ai_process", completed["call_usages"][0]["stage"])
+            self.assertEqual("success", completed["stage_statuses"]["ai_process"])
+            self.assertTrue(completed["stages"]["source_llm"]["reused"])
+            self.assertEqual(91.0, completed["total_score"])
+            self.assertEqual(["基础语法", "AI过程性应用"], [d["name"] for d in completed["dimension_scores"]])
+        finally:
+            main.SCORING_CONFIG.reset(token)
+
+    async def test_auto_process_missing_material_fails_without_model_or_zero(self) -> None:
+        request = build_request(process_method="ai_only", submitted_ai=False)
+        token = main.SCORING_CONFIG.set(base_cfg())
+        try:
+            with patch.object(main, "http_post", new=AsyncMock(return_value=ok_source_response())) as call:
+                result = await main.score_configured(request)
+            self.assertEqual(1, call.await_count)
+            self.assertEqual("failed", result["stage_statuses"]["ai_process"])
+            self.assertIsNone(result["ai_process_result"]["total_score"])
+            self.assertIsNone(result["total_score"])
+        finally:
+            main.SCORING_CONFIG.reset(token)
+
+    async def test_auto_process_retries_incomplete_output_without_repeating_source(self) -> None:
+        request = build_request(process_method="ai_only")
+        incomplete = ok_ai_process_response().json()
+        incomplete["choices"][0]["message"]["content"] = json.dumps({"dimension_scores": []})
+        token = main.SCORING_CONFIG.set(base_cfg(max_task_requests=3))
+        try:
+            with patch.object(main, "http_post", new=AsyncMock(side_effect=[
+                ok_source_response(), make_response(200, incomplete), ok_ai_process_response(),
+            ])):
+                result = await main.score_configured(request)
+            self.assertEqual(["source", "ai_process", "ai_process"], [row["stage"] for row in result["call_usages"]])
+            self.assertEqual("failed", result["call_usages"][1]["status"])
+            self.assertEqual("success", result["stage_statuses"]["ai_process"])
+            self.assertEqual(91.0, result["total_score"])
+        finally:
+            main.SCORING_CONFIG.reset(token)
+
+    async def test_explicit_zero_for_confirmed_absence_never_applies_to_corrupt_or_empty_material(self) -> None:
+        token = main.SCORING_CONFIG.set(base_cfg())
+        try:
+            for kind in ("absent", "corrupt", "empty"):
+                with self.subTest(kind=kind):
+                    request = build_request(process_method="ai_only", submitted_ai=(kind != "absent"),
+                                            corrupted_ai=(kind == "corrupt"))
+                    request.rubric_json["dimensions"][1]["scoring_bands"] = [
+                        {"score_min": 0, "score_max": 0, "criteria": "未提交AI交互记录"},
+                    ]
+                    if kind == "empty":
+                        request.code_json["ai_process"]["files"][0]["conversation_preview"] = []
+                    with patch.object(main, "http_post", new=AsyncMock(return_value=ok_source_response())) as call:
+                        result = await main.score_configured(request)
+                    self.assertEqual(1, call.await_count)
+                    self.assertEqual("success" if kind == "absent" else "failed", result["stage_statuses"]["ai_process"])
+                    self.assertEqual(0 if kind == "absent" else None, result["ai_process_result"]["total_score"])
+        finally:
+            main.SCORING_CONFIG.reset(token)
+
+    def test_ai_process_prompt_redacts_credentials_and_limits_evidence(self) -> None:
+        request = build_request(process_method="ai_only")
+        message = {"role": "user", "content": '如何调试？"password": "fake pass" API Key=fakeKey 教师密码：fakePwd 身份12345619990101123X'}
+        request.code_json["ai_process"]["files"] = [
+            {"valid_json": True, "conversation_preview": [message] * n} for n in (5, 12, 12, 12)
+        ]
+        evidence = main.ai_process_prompt_evidence(request.code_json["ai_process"])
+        self.assertEqual(24, sum(len(file["messages"]) for file in evidence))
+        prompt = main.build_ai_process_prompt(request, request.rubric_json)
+        for secret in ('fake pass', 'fakeKey', 'fakePwd', '12345619990101123X'):
+            self.assertNotIn(secret, prompt)
+        self.assertIn('如何调试', prompt)
+
     async def test_r01_all_stages_succeed_with_exact_model_call_counts(self) -> None:
         # M02-R1 需求变更：AI过程性应用评分改由教师人工完成，模型只评分自动部分(80分)，AI过程自动阶段恒为 skipped（0次模型调用），最终总分待人工评分后生成。
         req = build_request()

@@ -141,4 +141,9 @@ public class TAiReport implements Serializable {
     /** M02: 提交源码结构快照 SHA-256 */
     @TableField("source_hash")
     private String sourceHash;
+
+    public boolean hasCompletedAutomaticStages() {
+        return ("success".equals(llmStatus) || "skipped".equals(llmStatus))
+                && ("success".equals(aiProcessStatus) || "skipped".equals(aiProcessStatus));
+    }
 }

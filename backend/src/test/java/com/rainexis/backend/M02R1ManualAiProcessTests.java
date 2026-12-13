@@ -11,6 +11,7 @@ import com.rainexis.backend.controller.api.GradePublishApiController;
 import com.rainexis.backend.controller.api.TeacherReviewApiController;
 import com.rainexis.backend.entity.TAiCallUsage;
 import com.rainexis.backend.entity.TAiReport;
+import com.rainexis.backend.entity.TGradePublish;
 import com.rainexis.backend.entity.TAiTask;
 import com.rainexis.backend.entity.TAssignment;
 import com.rainexis.backend.entity.TProjectStructure;
@@ -20,6 +21,7 @@ import com.rainexis.backend.entity.TTeacherReview;
 import com.rainexis.backend.entity.TUser;
 import com.rainexis.backend.mapper.TAiCallUsageMapper;
 import com.rainexis.backend.mapper.TAiReportMapper;
+import com.rainexis.backend.mapper.TGradePublishMapper;
 import com.rainexis.backend.mapper.TAiTaskMapper;
 import com.rainexis.backend.mapper.TAssignmentMapper;
 import com.rainexis.backend.mapper.TProjectStructureMapper;
@@ -78,6 +80,7 @@ class M02R1ManualAiProcessTests {
     @Autowired private TProjectStructureMapper structureMapper;
     @Autowired private TRubricMapper rubricMapper;
     @Autowired private TTeacherReviewMapper reviewMapper;
+    @Autowired private TGradePublishMapper publishMapper;
     @Autowired private TUserMapper userMapper;
     @Autowired private ObjectMapper objectMapper;
 
@@ -179,6 +182,53 @@ class M02R1ManualAiProcessTests {
         return new Fixture(assignment, rubric, submission, st, scope);
     }
 
+    @Test
+    void legacyPublicationKeepsItsReportWhenTheReviewIdOverlaps() throws Exception {
+        Fixture fixture = createFixture("旧版发布绑定", "{\"dimensions\":[]}", Map.of());
+        LocalDateTime publishedAt = LocalDateTime.now().minusMinutes(1).withNano(0);
+        TAiReport oldReport = new TAiReport();
+        oldReport.setId(2000000L);
+        oldReport.setSubmissionId(fixture.submission.getId());
+        oldReport.setCreatedAt(publishedAt.minusSeconds(1));
+        oldReport.setTotalScore(new BigDecimal("80.00"));
+        reportMapper.insert(oldReport);
+        fixture.submission.setStatus("published");
+        submissionMapper.updateById(fixture.submission);
+
+        TGradePublish publication = new TGradePublish();
+        publication.setAssignmentId(fixture.assignment.getId());
+        publication.setSubmissionId(fixture.submission.getId());
+        publication.setStudentId(student.getId());
+        publication.setReportId(oldReport.getId());
+        publication.setIsPublished((byte) 1);
+        publication.setFinalScore(oldReport.getTotalScore());
+        publication.setPublishedAt(publishedAt);
+        publishMapper.insert(publication);
+
+        for (LocalDateTime reviewTime : List.of(publishedAt.plusSeconds(1), publishedAt)) {
+            TAiReport draft = new TAiReport();
+            draft.setSubmissionId(fixture.submission.getId());
+            draft.setCreatedAt(reviewTime);
+            draft.setTotalScore(new BigDecimal("90.00"));
+            reportMapper.insert(draft);
+            TTeacherReview review = new TTeacherReview();
+            review.setId(oldReport.getId());
+            review.setSubmissionId(fixture.submission.getId());
+            review.setTeacherId(teacher.getId());
+            review.setAiReportId(draft.getId());
+            review.setFinalScore(draft.getTotalScore());
+            review.setCreatedAt(reviewTime);
+            reviewMapper.insert(review);
+
+            asStudent();
+            Map<String, Object> visible = publishApiController.myGrade(fixture.assignment.getId()).getData();
+            assertThat(visible.get("teacherReview")).isEqualTo("");
+            assertThat(((TGradePublish) visible.get("publish")).getFinalScore()).isEqualByComparingTo("80.00");
+            assertThat(((TAiReport) visible.get("aiReport")).getId()).isEqualTo(oldReport.getId());
+            reviewMapper.deleteById(review.getId());
+        }
+    }
+
     private TAiTask insertTask(Fixture f, int roundNo, String retryMode, String batchId) {
         TAiTask task = new TAiTask();
         task.setAssignmentId(f.assignment.getId());
@@ -196,13 +246,13 @@ class M02R1ManualAiProcessTests {
 
     @Test
     void r01_r06_r07_r08_r16_r17_r18_r19_auto80Manual20EndToEndWithStrictValidationAndBatchProgress100() throws Exception {
-        // R01: 自动 80 分 + 人工 AI过程性应用 20 分（旧模板误标 ai_only 仍被强制归类为 manual）
+        // R01: 自动 80 分 + 人工 AI过程性应用 20 分（已明确保存为 manual 的历史快照）
         String rubricJson = """
                 {
                   "dimensions": [
                     {"dimension_id":"d_core","name":"核心功能","max_score":50,"criteria":"面向对象实现","scoring_method":"ai_semantic"},
                     {"dimension_id":"d_qual","name":"代码质量","max_score":30,"criteria":"代码规范与异常","scoring_method":"ai_semantic"},
-                    {"dimension_id":"d_ai","name":"AI过程性应用","max_score":20,"criteria":"有效记录 AI 协作与调试过程","scoring_method":"ai_only","scoring_bands":[{"label":"优秀","min":16,"max":20,"criteria":"高质量协作"}]}
+                    {"dimension_id":"d_ai","name":"AI过程性应用","max_score":20,"criteria":"有效记录 AI 协作与调试过程","scoring_method":"manual","scoring_bands":[{"label":"优秀","min":16,"max":20,"criteria":"高质量协作"}]}
                   ]
                 }
                 """;
@@ -214,7 +264,7 @@ class M02R1ManualAiProcessTests {
                 ))
         );
         Fixture f = createFixture("M02-R1 80/20", rubricJson, validAiRef);
-        assertThat(RubricScoringPolicy.method("ai_only", "AI过程性应用")).isEqualTo(RubricScoringPolicy.MANUAL);
+        assertThat(RubricScoringPolicy.method("manual", "AI过程性应用")).isEqualTo(RubricScoringPolicy.MANUAL);
 
         TAiTask task = insertTask(f, 1, "full", "batch-r19");
         Map<String, Object> cb = new LinkedHashMap<>();
@@ -483,5 +533,30 @@ class M02R1ManualAiProcessTests {
         asStudent();
         Map<String, Object> myGrade = publishApiController.myGrade(f.assignment.getId()).getData();
         assertThat(((com.rainexis.backend.entity.TGradePublish) myGrade.get("publish")).getFinalScore()).isEqualByComparingTo("93.00");
+
+        asTeacher();
+        var republish = new GradePublishApiController.PushRequest(List.of(f.submission.getId()), r3Report.getId());
+        assertThatThrownBy(() -> publishApiController.push(republish)).isInstanceOf(BusinessException.class);
+        String round3Manual = objectMapper.writeValueAsString(List.of(
+                Map.of("name", "基础语法", "score", 60, "max_score", 80, "scoring_method", "ai_semantic"),
+                Map.of("name", "AI过程性应用", "score", 15, "max_score", 20, "scoring_method", "manual")
+        ));
+        reviewApiController.save(f.submission.getId(), new TeacherReviewApiController.ReviewRequest(
+                null, "确认第3轮", round3Manual, null, r3Report.getId()));
+        // A generic publish request cannot promote the draft re-review.
+        publishApiController.push(new GradePublishApiController.PushRequest(List.of(f.submission.getId())));
+        asStudent();
+        assertThat(((TAiReport) publishApiController.myGrade(f.assignment.getId()).getData().get("aiReport")).getId())
+                .isEqualTo(r2AfterRetry.getId());
+
+        asTeacher();
+        publishApiController.push(republish);
+        assertThat(reviewApiController.history(f.submission.getId()).getData())
+                .anyMatch(review -> r2AfterRetry.getId().equals(review.getAiReportId()));
+        asStudent();
+        Map<String, Object> newGrade = publishApiController.myGrade(f.assignment.getId()).getData();
+        assertThat(((TAiReport) newGrade.get("aiReport")).getId()).isEqualTo(r3Report.getId());
+        assertThat(((com.rainexis.backend.entity.TGradePublish) newGrade.get("publish")).getFinalScore())
+                .isEqualByComparingTo("75.00");
     }
 }

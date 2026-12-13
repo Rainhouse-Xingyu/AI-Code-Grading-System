@@ -46,9 +46,6 @@ public class RubricTemplateStructureService {
         item.setTargetLanguage("auto".equals(language) ? "" : language);
         String text = (item.getDimensionName() == null ? "" : item.getDimensionName()) + " " + (item.getPointName() == null ? "" : item.getPointName());
         item.setScoringMethod(RubricScoringPolicy.method(item.getScoringMethod(), text));
-        if (RubricScoringPolicy.isAiProcessText(text)) {
-            item.setScoringMethod(RubricScoringPolicy.MANUAL);
-        }
         List<Map<String, Object>> bands = bands(item);
         for (Map<String, Object> band : bands) {
             BigDecimal min = new BigDecimal(String.valueOf(band.get("score_min")));

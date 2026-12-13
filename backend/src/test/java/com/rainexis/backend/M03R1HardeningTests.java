@@ -230,7 +230,7 @@ class M03R1HardeningTests {
         assertThat(deadlineRec.get("leaseRecovered")).isEqualTo(1);
         assertThat(taskMapper.selectById(tDead.getId()).getStatus()).isEqualTo("pending");
 
-        // M03-R1-04: Single call usage immediately recorded & ai_process rejected (M02-R1)
+        // Both automatic stages record individual calls immediately and deduplicate their replays.
         Map<String, Object> u1 = new LinkedHashMap<>();
         u1.put("attempt_index", 1);
         u1.put("stage", "source");
@@ -247,8 +247,9 @@ class M03R1HardeningTests {
 
         Map<String, Object> aiProcUsage = Map.of("attempt_index", 2, "stage", "ai_process", "total_tokens", 100);
         Map<String, Object> rAi = aiScoringService.recordSingleCallUsage(tDead.getId(), "exec-slow", aiProcUsage);
-        assertThat(rAi.get("recorded")).isEqualTo(false);
-        assertThat(callUsageMapper.selectCount(new LambdaQueryWrapper<TAiCallUsage>().eq(TAiCallUsage::getTaskId, tDead.getId()))).isEqualTo(1L);
+        assertThat(rAi.get("recorded")).isEqualTo(true);
+        aiScoringService.recordSingleCallUsage(tDead.getId(), "exec-slow", aiProcUsage);
+        assertThat(callUsageMapper.selectCount(new LambdaQueryWrapper<TAiCallUsage>().eq(TAiCallUsage::getTaskId, tDead.getId()))).isEqualTo(2L);
 
         // M03-R1-07 #7: Legacy unleased running task (639-643 pattern) MUST NOT be auto-recovered by scheduled recoverStaleTasks!
         TSubmission sLegacy = createSubmission("R1-07-Legacy639");

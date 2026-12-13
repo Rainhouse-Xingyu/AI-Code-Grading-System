@@ -1,6 +1,7 @@
 package com.rainexis.backend.controller.api;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rainexis.backend.common.ApiResponse;
@@ -38,6 +39,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Isolation;
 
 /**
  * 成绩发布 API 控制器
@@ -77,27 +79,52 @@ public class GradePublishApiController {
 
     /** 批量发布成绩（需先完成教师复核，需 CSRF Token） */
     @PostMapping("/push")
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public ApiResponse<List<TGradePublish>> push(@RequestBody PushRequest request) {
         AuthContext.requireTeacher();
         if (request == null || request.submissionIds() == null || request.submissionIds().isEmpty()) {
             throw BusinessException.badRequest("请选择待推送成绩");
         }
+        if (request.aiReportId() != null && request.submissionIds().size() != 1) {
+            throw BusinessException.badRequest("重新发布时只能确认一份评分报告");
+        }
         List<TGradePublish> result = new ArrayList<>();
-        for (Long submissionId : request.submissionIds()) {
-            TSubmission submission = accessControlService.requireTeacherSubmissionAccess(submissionId);
-            TTeacherReview review = latestReview(submissionId);
+        for (Long submissionId : request.submissionIds().stream().distinct().sorted().toList()) {
+            accessControlService.requireTeacherSubmissionAccess(submissionId);
+            TSubmission submission = lockSubmission(submissionId);
+            TGradePublish publication = activePublication(submissionId);
+            if (publication != null) {
+                if (request.aiReportId() == null || request.aiReportId().equals(submission.getCurrentReportId())) {
+                    result.add(publication);
+                } else {
+                    TAiReport report = reportMapper.latestRound(submissionId);
+                    TTeacherReview review = latestReview(submissionId, request.aiReportId());
+                    if (!Boolean.TRUE.equals(submission.getCurrent()) || report == null
+                            || !request.aiReportId().equals(report.getId()) || !report.hasCompletedAutomaticStages()
+                            || review == null || review.getCreatedAt() == null || publication.getPublishedAt() == null
+                            || review.getCreatedAt().isBefore(publication.getPublishedAt())) {
+                        throw BusinessException.conflict("请先复核要重新发布的新一轮评分报告");
+                    }
+                    result.add(publishSubmission(submission, report, review, publication));
+                }
+                continue;
+            }
+            TTeacherReview review = latestReview(submissionId, request.aiReportId());
             if (review == null) {
                 throw BusinessException.conflict("请先完成教师复核后再发布成绩");
             }
-            result.add(publishSubmission(submission, review));
+            if (request.aiReportId() != null && !request.aiReportId().equals(currentReport(submission).getId())
+                    || isReviewForDifferentReport(submission, review)) {
+                throw BusinessException.conflict("当前评分报告尚未复核，不能发布旧轮次成绩");
+            }
+            result.add(publishSubmission(submission, resolvePublishedReport(submission, review), review, null));
         }
         return ApiResponse.ok(result);
     }
 
     /** 按当前作业一键推送所有已复核成绩（教师班级/作业维度，需 CSRF Token） */
     @PostMapping("/push-all")
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public ApiResponse<List<TGradePublish>> pushAll(@RequestBody PushAllRequest request) {
         AuthContext.requireTeacher();
         if (request == null || request.assignmentId() == null) {
@@ -107,12 +134,15 @@ public class GradePublishApiController {
         List<TSubmission> submissions = submissionMapper.selectList(new LambdaQueryWrapper<TSubmission>()
                 .eq(TSubmission::getAssignmentId, request.assignmentId())
                 .eq(TSubmission::getCurrent, true)
-                .orderByAsc(TSubmission::getStudentId));
+                .orderByAsc(TSubmission::getId));
         List<TGradePublish> result = new ArrayList<>();
-        for (TSubmission submission : submissions.stream().filter(accessControlService::canTeacherAccessSubmission).toList()) {
+        for (TSubmission candidate : submissions.stream().filter(accessControlService::canTeacherAccessSubmission).toList()) {
+            if ("published".equals(candidate.getStatus())) continue;
+            TSubmission submission = lockSubmission(candidate.getId());
+            if (!Boolean.TRUE.equals(submission.getCurrent()) || activePublication(submission.getId()) != null) continue;
             TTeacherReview review = latestReview(submission.getId());
-            if (review != null) {
-                result.add(publishSubmission(submission, review));
+            if (review != null && !isReviewForDifferentReport(submission, review)) {
+                result.add(publishSubmission(submission, resolvePublishedReport(submission, review), review, null));
             }
         }
         if (result.isEmpty()) {
@@ -167,10 +197,35 @@ public class GradePublishApiController {
     }
 
     private TTeacherReview latestReview(Long submissionId) {
+        return latestReview(submissionId, null);
+    }
+
+    private TSubmission lockSubmission(Long submissionId) {
+        TSubmission submission = submissionMapper.selectOne(new LambdaQueryWrapper<TSubmission>()
+                .eq(TSubmission::getId, submissionId).last("FOR UPDATE"));
+        if (submission == null) throw BusinessException.notFound("提交不存在");
+        return submission;
+    }
+
+    private TTeacherReview latestReview(Long submissionId, Long reportId) {
         return reviewMapper.selectOne(new LambdaQueryWrapper<TTeacherReview>()
                 .eq(TTeacherReview::getSubmissionId, submissionId)
+                .eq(reportId != null, TTeacherReview::getAiReportId, reportId)
                 .orderByDesc(TTeacherReview::getCreatedAt)
                 .orderByDesc(TTeacherReview::getId)
+                .last("limit 1"));
+    }
+
+    private boolean isReviewForDifferentReport(TSubmission submission, TTeacherReview review) {
+        return submission.getCurrentReportId() != null && review.getAiReportId() != null
+                && !submission.getCurrentReportId().equals(review.getAiReportId());
+    }
+
+    private TGradePublish activePublication(Long submissionId) {
+        return publishMapper.selectOne(new LambdaQueryWrapper<TGradePublish>()
+                .eq(TGradePublish::getSubmissionId, submissionId)
+                .eq(TGradePublish::getIsPublished, (byte) 1)
+                .orderByDesc(TGradePublish::getPublishedAt, TGradePublish::getId)
                 .last("limit 1"));
     }
 
@@ -205,11 +260,14 @@ public class GradePublishApiController {
         return report;
     }
 
-    private TGradePublish publishSubmission(TSubmission submission, TTeacherReview review) {
-        TAiReport report = resolvePublishedReport(submission, review);
+    private TGradePublish publishSubmission(TSubmission submission, TAiReport report, TTeacherReview review,
+                                            TGradePublish publication) {
+        if ("failed".equals(report.getAiProcessStatus())) {
+            throw BusinessException.conflict("AI 过程性应用评分失败，不能发布成绩");
+        }
         ensureManualDimensionsCompleted(submission, report, review);
         BigDecimal score = finalPublishedScore(review.getFinalScore(), submission);
-        TGradePublish publish = publishMapper.selectOne(new LambdaQueryWrapper<TGradePublish>()
+        TGradePublish publish = publication != null ? publication : publishMapper.selectOne(new LambdaQueryWrapper<TGradePublish>()
                 .eq(TGradePublish::getSubmissionId, submission.getId())
                 .last("limit 1"));
         if (publish == null) {
@@ -226,6 +284,17 @@ public class GradePublishApiController {
             publishMapper.insert(publish);
         } else {
             publishMapper.updateById(publish);
+        }
+        if (publication != null) {
+            reportMapper.update(new LambdaUpdateWrapper<TAiReport>()
+                    .eq(TAiReport::getSubmissionId, submission.getId())
+                    .eq(TAiReport::getCurrent, true)
+                    .ne(TAiReport::getId, report.getId())
+                    .set(TAiReport::getCurrent, false));
+            reportMapper.update(new LambdaUpdateWrapper<TAiReport>()
+                    .eq(TAiReport::getId, report.getId()).set(TAiReport::getCurrent, true));
+            submission.setCurrentReportId(report.getId());
+            submission.setCurrentScore(review.getFinalScore());
         }
         submission.setStatus("published");
         submissionMapper.updateById(submission);
@@ -310,7 +379,10 @@ public class GradePublishApiController {
         return reviewScore.multiply(multiplier).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
     }
 
-    public record PushRequest(List<Long> submissionIds) {
+    public record PushRequest(List<Long> submissionIds, Long aiReportId) {
+        public PushRequest(List<Long> submissionIds) {
+            this(submissionIds, null);
+        }
     }
 
     public record PushAllRequest(Long assignmentId) {

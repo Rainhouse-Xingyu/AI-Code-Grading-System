@@ -308,7 +308,7 @@ class M01HttpRetryBudgetAndUsageTests(unittest.IsolatedAsyncioTestCase):
         dims = [{"dimension_id": "d1", "name": "基础语法", "max_score": 80}]
         if ai_process is not None:
             code["ai_process"] = ai_process
-            dims.append({"dimension_id": "d2", "name": "AI过程性应用", "max_score": 20})
+            dims.append({"dimension_id": "d2", "name": "AI过程性应用", "max_score": 20, "scoring_method": "manual"})
         return main.ScoreRequest(task_id=501, submission_id=601, code_json=code, rubric_json={"dimensions": dims})
 
     async def test_output_param_modes_and_length_budget_step_up_once(self) -> None:

@@ -197,7 +197,7 @@ class M02WorkflowDecouplingAndHistoryTests {
                 {
                   "dimensions": [
                     {"dimension_id":"d_src","name":"基础语法","max_score":80,"criteria":"Java 类与方法","scoring_method":"ai_semantic"},
-                    {"dimension_id":"d_ai","name":"AI过程性应用","max_score":20,"criteria":"有效使用 AI","scoring_method":"ai_semantic"}
+                    {"dimension_id":"d_ai","name":"AI过程性应用","max_score":20,"criteria":"有效使用 AI","scoring_method":"manual"}
                   ]
                 }
                 """;

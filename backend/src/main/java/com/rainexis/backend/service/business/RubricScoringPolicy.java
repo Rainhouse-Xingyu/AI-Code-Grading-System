@@ -12,7 +12,6 @@ public final class RubricScoringPolicy {
     public static final String MANUAL = "manual";
     private RubricScoringPolicy() {}
 
-    /** M02-R1: AI过程性应用评分统一识别规则（仅允许教师人工评分，禁止模型打分）。 */
     public static boolean isAiProcessText(String text) {
         if (text == null || text.isBlank()) {
             return false;
@@ -42,15 +41,12 @@ public final class RubricScoringPolicy {
             if (!Set.of(AVERAGE, SEMANTIC, AI, MANUAL).contains(explicit)) {
                 throw BusinessException.badRequest("评分方式无效");
             }
-            // M02-R1: AI过程性应用强制归类为人工评分，禁止旧模板显式 ai_only/ai_semantic 绕过限制。
-            if (isAiProcessText(safeText)) {
-                return MANUAL;
-            }
-            // Legacy templates opt into the new policy when graded again.
+            if (safeText.contains("系统交互")) return MANUAL;
+            // Legacy average scoring uses the semantic policy.
             return AVERAGE.equals(explicit) ? SEMANTIC : explicit;
         }
-        if (isAiProcessText(safeText)) return MANUAL;
         if (safeText.contains("系统交互")) return MANUAL;
+        if (isAiProcessText(safeText)) return AI;
         if (safeText.contains("新技术") || safeText.contains("创新")) return AI;
         return SEMANTIC;
     }
@@ -59,12 +55,10 @@ public final class RubricScoringPolicy {
         if (dimension == null) {
             return SEMANTIC;
         }
-        if (isAiProcessDimension(dimension)) {
-            return MANUAL;
-        }
         String text = String.valueOf(dimension.getOrDefault("name", ""));
         String explicit = dimension.get("scoring_method") instanceof String value ? value : "";
         if (explicit.isBlank() && Boolean.TRUE.equals(dimension.get("manual_review_required"))) return MANUAL;
+        if (explicit.isBlank() && isAiProcessDimension(dimension) && !text.contains("系统交互")) return AI;
         return method(explicit, text);
     }
 }

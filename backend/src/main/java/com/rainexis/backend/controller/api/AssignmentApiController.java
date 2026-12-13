@@ -1,10 +1,15 @@
 package com.rainexis.backend.controller.api;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.rainexis.backend.common.ApiResponse;
 import com.rainexis.backend.common.BusinessException;
 import com.rainexis.backend.entity.TAssignment;
+import com.rainexis.backend.entity.TAiTask;
+import com.rainexis.backend.entity.TRubric;
 import com.rainexis.backend.entity.TRubricTemplateItem;
 import com.rainexis.backend.entity.TRubricTemplate;
 import com.rainexis.backend.entity.TSubmission;
@@ -270,6 +275,78 @@ public class AssignmentApiController {
         persistTemplateDimensionItems(assignment.getId(), selectedTemplateItems);
         if (request.published()) releaseOwnClasses(assignment, request.ownClassRelease());
         return ApiResponse.ok(assignmentClassService.attachClassNames(assignment));
+    }
+
+    @PatchMapping("/{id}/enable-ai-process")
+    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public ApiResponse<TAssignment> enableAiProcess(@PathVariable Long id) {
+        TAssignment authorized = accessControlService.requireAssignmentAccess(id);
+        semesterService.requireActive(authorized.getSemesterId());
+        if (Boolean.TRUE.equals(authorized.getTeacherReleaseRequired())
+                || (!AuthContext.get().isAdmin() && assignmentClassService.ownClassNames(authorized, AuthContext.get()).isEmpty())) {
+            throw BusinessException.forbidden("仅可切换自己负责的班级作业评分方式");
+        }
+        TAssignment assignment = assignmentMapper.selectOne(new LambdaQueryWrapper<TAssignment>()
+                .eq(TAssignment::getId, id).last("FOR UPDATE"));
+        if (assignment == null || !hasSelectedRubric(assignment)) {
+            throw BusinessException.conflict("该作业缺少可编辑的评分标准快照");
+        }
+        if (rubricMapper.exists(new LambdaQueryWrapper<TRubric>()
+                .eq(TRubric::getAssignmentId, id).eq(TRubric::getIsActive, (byte) 1))) {
+            throw BusinessException.conflict("该作业仍使用独立的旧评分标准，请先由管理员核对当前规则");
+        }
+        if (taskMapper.selectCount(new LambdaQueryWrapper<TAiTask>().eq(TAiTask::getAssignmentId, id)
+                .in(TAiTask::getStatus, List.of("pending", "queued", "running", "callback_pending"))) > 0) {
+            throw BusinessException.conflict("请等待本作业正在进行的评分和回调结束");
+        }
+        try {
+            JsonNode snapshot = objectMapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+                    .readTree(assignment.getNormalizedRubricJson());
+            if (!(snapshot instanceof ObjectNode rubric) || !rubric.path("dimensions").isArray()) {
+                throw BusinessException.conflict("评分标准快照格式无效");
+            }
+            boolean changed = false;
+            BigDecimal auto = BigDecimal.ZERO;
+            BigDecimal manual = BigDecimal.ZERO;
+            for (JsonNode item : rubric.path("dimensions")) {
+                if (!(item instanceof ObjectNode dimension)) {
+                    throw BusinessException.conflict("评分项格式无效");
+                }
+                Map<String, Object> values = objectMapper.convertValue(dimension, new com.fasterxml.jackson.core.type.TypeReference<>() {});
+                String name = dimension.path("name").asText();
+                if (!name.contains("系统交互") && RubricScoringPolicy.isAiProcessDimension(values)) {
+                    changed |= !RubricScoringPolicy.AI.equals(dimension.path("scoring_method").asText())
+                            || dimension.has("manual_review_required") || dimension.has("manual_review_reason");
+                    dimension.put("scoring_method", RubricScoringPolicy.AI);
+                    dimension.remove(List.of("manual_review_required", "manual_review_reason"));
+                }
+                JsonNode max = dimension.hasNonNull("max_score") ? dimension.get("max_score") : dimension.get("weight");
+                if (max == null) throw BusinessException.conflict("评分项缺少满分");
+                BigDecimal value = new BigDecimal(max.asText());
+                String method = RubricScoringPolicy.method(dimension.path("scoring_method").asText(), name);
+                if (RubricScoringPolicy.MANUAL.equals(method)
+                        || (dimension.path("scoring_method").asText().isBlank() && dimension.path("manual_review_required").asBoolean())) {
+                    manual = manual.add(value);
+                } else {
+                    auto = auto.add(value);
+                }
+            }
+            if (changed) {
+                rubric.put("auto_max_score", auto);
+                rubric.put("manual_max_score", manual);
+                assignment.setNormalizedRubricJson(objectMapper.writeValueAsString(rubric));
+                assignmentMapper.updateById(assignment);
+            }
+        } catch (BusinessException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw BusinessException.conflict("无法读取本作业评分标准快照");
+        }
+        return ApiResponse.ok(assignmentClassService.attachClassNames(assignment));
+    }
+
+    private boolean hasSelectedRubric(TAssignment assignment) {
+        return assignment.getNormalizedRubricJson() != null && !assignment.getNormalizedRubricJson().isBlank();
     }
 
     /** 发布作业（变为学生可见） */

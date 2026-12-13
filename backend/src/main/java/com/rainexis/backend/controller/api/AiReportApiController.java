@@ -91,13 +91,18 @@ public class AiReportApiController {
     }
 
     @GetMapping("/{submissionId}")
-    public ApiResponse<TAiReport> teacherReport(@PathVariable Long submissionId) {
+    public ApiResponse<TAiReport> teacherReport(@PathVariable Long submissionId,
+                                                @RequestParam(defaultValue = "false") boolean latestRound) {
         AuthContext.requireTeacher();
         accessControlService.requireTeacherSubmissionAccess(submissionId);
+        if (latestRound) {
+            TAiReport report = reportMapper.latestRound(submissionId);
+            if (report != null) return ApiResponse.ok(report);
+        }
         return ApiResponse.ok(latestReport(submissionId));
     }
 
-    /** M02-R1: 教师查看某份提交的 AI 交互参考材料与人工评分维度配置（只读参考，不参与自动模型打分） */
+    /** 教师查看某份提交的 AI 交互参考材料与人工评分维度配置。 */
     @GetMapping("/{submissionId}/reference-materials")
     public ApiResponse<Map<String, Object>> referenceMaterials(@PathVariable Long submissionId) {
         AuthContext.requireTeacher();
@@ -124,16 +129,16 @@ public class AiReportApiController {
         String notice;
         if (!submitted || totalFiles <= 0) {
             status = "not_submitted";
-            notice = "学生未提交 AI 交互记录（仅供参考，不自动给 0 分，请教师结合实际情况人工评分）";
+            notice = "未检测到 AI 交互记录，请核查原始材料及本作业的缺交评分规则";
         } else if (validFiles <= 0) {
             status = "corrupted";
-            notice = "检测到 " + totalFiles + " 个 AI 交互 JSON 文件，但均无法解析（仅供参考，不阻断源码评分，请教师核查原始材料）";
+            notice = "检测到 " + totalFiles + " 个 AI 交互 JSON 文件，但均无法解析，请核查原始材料";
         } else if (validFiles < totalFiles || messageCount < 2) {
             status = "incomplete";
             notice = "检测到 " + totalFiles + " 个 AI 交互 JSON（可解析 " + validFiles + " 个，约 " + messageCount + " 条消息），交互记录可能不完整，请教师人工核查";
         } else {
             status = "valid";
-            notice = "检测到 " + validFiles + " 个有效 AI 交互 JSON（约 " + messageCount + " 条消息），可供教师人工评分参考";
+            notice = "检测到 " + validFiles + " 个有效 AI 交互 JSON（约 " + messageCount + " 条消息），教师可查看对话证据";
         }
         Map<String, Object> aiInteraction = new LinkedHashMap<>();
         aiInteraction.put("submitted", submitted);

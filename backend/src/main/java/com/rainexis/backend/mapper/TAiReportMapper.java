@@ -1,11 +1,19 @@
 package com.rainexis.backend.mapper;
 
 import com.rainexis.backend.entity.TAiReport;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import java.util.List;
 import org.apache.ibatis.annotations.Select;
 
 public interface TAiReportMapper extends BaseMapper<TAiReport> {
+    default TAiReport latestRound(Long submissionId) {
+        return selectOne(new LambdaQueryWrapper<TAiReport>()
+                .eq(TAiReport::getSubmissionId, submissionId)
+                .orderByDesc(TAiReport::getRoundNo, TAiReport::getId)
+                .last("limit 1"));
+    }
+
     @Select("""
             SELECT r.submission_id, r.model_name, r.token_usage
             FROM t_ai_report r
