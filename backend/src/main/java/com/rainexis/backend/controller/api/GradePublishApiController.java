@@ -262,8 +262,8 @@ public class GradePublishApiController {
 
     private TGradePublish publishSubmission(TSubmission submission, TAiReport report, TTeacherReview review,
                                             TGradePublish publication) {
-        if ("failed".equals(report.getAiProcessStatus())) {
-            throw BusinessException.conflict("AI 过程性应用评分失败，不能发布成绩");
+        if (report.getAiProcessStatus() != null && !Set.of("success", "skipped").contains(report.getAiProcessStatus())) {
+            throw BusinessException.conflict("AI 过程性应用尚未评分完成，不能发布成绩");
         }
         ensureManualDimensionsCompleted(submission, report, review);
         BigDecimal score = finalPublishedScore(review.getFinalScore(), submission);

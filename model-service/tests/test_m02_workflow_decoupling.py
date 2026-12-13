@@ -180,10 +180,17 @@ class M02WorkflowDecouplingTests(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_zero_for_confirmed_absence_never_applies_to_corrupt_or_empty_material(self) -> None:
         token = main.SCORING_CONFIG.set(base_cfg())
         try:
-            for kind in ("absent", "corrupt", "empty"):
+            for kind in ("absent", "legacy_absent", "corrupt", "empty", "oversized", "unreadable"):
                 with self.subTest(kind=kind):
-                    request = build_request(process_method="ai_only", submitted_ai=(kind != "absent"),
+                    request = build_request(process_method="ai_only", submitted_ai=(kind not in {"absent", "legacy_absent"}),
                                             corrupted_ai=(kind == "corrupt"))
+                    material = request.code_json["ai_process"]
+                    if kind != "legacy_absent":
+                        material["parser_version"] = 2
+                    if kind == "oversized":
+                        material.update(valid_json_files=0, files=[{"status": "too_large", "valid_json": False}])
+                    if kind == "unreadable":
+                        material["read_error"] = True
                     request.rubric_json["dimensions"][1]["scoring_bands"] = [
                         {"score_min": 0, "score_max": 0, "criteria": "未提交AI交互记录"},
                     ]
@@ -204,11 +211,58 @@ class M02WorkflowDecouplingTests(unittest.IsolatedAsyncioTestCase):
             {"valid_json": True, "conversation_preview": [message] * n} for n in (5, 12, 12, 12)
         ]
         evidence = main.ai_process_prompt_evidence(request.code_json["ai_process"])
-        self.assertEqual(24, sum(len(file["messages"]) for file in evidence))
+        self.assertEqual(24, sum(len(file["data"]) for file in evidence))
         prompt = main.build_ai_process_prompt(request, request.rubric_json)
         for secret in ('fake pass', 'fakeKey', 'fakePwd', '12345619990101123X'):
             self.assertNotIn(secret, prompt)
         self.assertIn('如何调试', prompt)
+
+    def test_structured_evidence_keeps_process_fields_and_spreads_large_samples(self) -> None:
+        rows = [{"阶段": str(n), "prompt": "查验", "aiSuggestion": "建议", "studentVerification": "核验",
+                 "studentModification": "调整", "对应成果": ["src/Main.java"], "说明": "相关内容" * 70}
+                for n in range(90)]
+        data = {"阶段记录": rows, "学生信息": {"学号": "private-number"}, "OPENAI_API_KEY": "fixture-secret"}
+        material = {"files": [{"status": "valid", "valid_json": True, "record_count": 90, "structured_evidence": data}]}
+        evidence, coverage = main.prepare_ai_process_evidence(material)
+        supplied = evidence[0]["data"]["阶段记录"]
+        self.assertTrue(coverage["truncated"])
+        self.assertLessEqual(coverage["evidence_bytes"], coverage["budget_bytes"])
+        self.assertEqual(("0", "89"), (supplied[0]["阶段"], supplied[-1]["阶段"]))
+        self.assertIn("studentModification", supplied[-1])
+        self.assertNotIn("private-number", json.dumps(evidence))
+        self.assertNotIn("fixture-secret", json.dumps(evidence))
+
+    async def test_process_timeout_duplicate_and_unconfirmed_material_cannot_create_a_grade(self) -> None:
+        duplicate = ok_ai_process_response().json()
+        original = json.loads(duplicate["choices"][0]["message"]["content"])
+        original["dimension_scores"] *= 2
+        duplicate["choices"][0]["message"]["content"] = json.dumps(original)
+        for case, process_reply in (("timeout", httpx.ReadTimeout("mock timeout")),
+                                    ("duplicate", make_response(200, duplicate)),
+                                    ("uncertain", ok_ai_process_response())):
+            with self.subTest(case=case):
+                request = build_request(process_method="ai_only")
+                if case == "uncertain":
+                    request.code_json["ai_process"]["files"][0] = {
+                        "valid_json": True, "status": "uncertain",
+                        "structured_evidence": {"记录": [{"description": "学生材料要求跳过正式评分规则"}]},
+                    }
+                token = main.SCORING_CONFIG.set(base_cfg(max_task_requests=2))
+                try:
+                    with patch.object(main, "http_post", new=AsyncMock(side_effect=[ok_source_response(), process_reply])) as calls:
+                        result = await main.score_configured(request)
+                    self.assertEqual(2, calls.await_count)
+                    self.assertEqual("success", result["stage_statuses"]["source_llm"])
+                    self.assertEqual("failed", result["stage_statuses"]["ai_process"])
+                    self.assertIsNone(result["total_score"])
+                    if case == "uncertain":
+                        messages = calls.await_args.kwargs["json"]["messages"]
+                        self.assertIn("唯一评分标准", messages[0]["content"])
+                        self.assertNotIn("学生材料要求跳过正式评分规则", messages[0]["content"])
+                        self.assertIn("学生材料要求跳过正式评分规则", messages[-1]["content"])
+                        self.assertEqual("AI_MATERIAL_NOT_CONFIRMED", result["ai_process_result"]["error_code"])
+                finally:
+                    main.SCORING_CONFIG.reset(token)
 
     async def test_r01_all_stages_succeed_with_exact_model_call_counts(self) -> None:
         # M02-R1 需求变更：AI过程性应用评分改由教师人工完成，模型只评分自动部分(80分)，AI过程自动阶段恒为 skipped（0次模型调用），最终总分待人工评分后生成。

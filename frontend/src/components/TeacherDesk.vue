@@ -803,9 +803,9 @@
                     </el-form-item>
                   </el-form>
                   <div class="review-primary-actions">
-                    <el-button :disabled="viewingHistoryReport || report.aiProcessStatus === 'failed'" @click="saveReview">保存复核</el-button>
+                    <el-button :disabled="viewingHistoryReport || reviewBlockedByProcess" @click="saveReview">保存复核</el-button>
                     <el-button v-if="regradingPublishedReport" type="primary" :disabled="viewingHistoryReport || !savedReportReview" @click="republishReport">重新发布</el-button>
-                    <el-button v-else type="primary" :disabled="viewingHistoryReport || report.aiProcessStatus === 'failed'" @click="publishGrades()">{{ publishButtonText }}</el-button>
+                    <el-button v-else type="primary" :disabled="viewingHistoryReport || reviewBlockedByProcess" @click="publishGrades()">{{ publishButtonText }}</el-button>
                   </div>
                   <div class="review-destructive-action destructive-zone">
                     <span>撤回后学生暂时无法查看已发布成绩。</span>
@@ -853,7 +853,7 @@
                       <el-collapse-item
                         v-for="(file, fIdx) in referenceMaterials.aiInteraction.files"
                         :key="file.path || fIdx"
-                        :title="`${file.path || 'AI交互记录'} · ${file.valid_json ? `可解析（约 ${file.message_count || 0} 条消息）` : '无法解析'}`"
+                        :title="`${file.path || 'AI 过程记录'} · ${aiMaterialFileLabel(file)}`"
                       >
                         <div v-if="file.conversation_preview && file.conversation_preview.length" class="ai-interaction-preview">
                           <div v-for="(msg, mIdx) in file.conversation_preview" :key="mIdx" style="margin-bottom: 6px; font-size: 13px;">
@@ -861,7 +861,7 @@
                             <span style="white-space: pre-wrap;">{{ msg.content }}</span>
                           </div>
                         </div>
-                        <p v-else style="color: #909399; font-size: 13px;">该文件暂无可预览的对话内容，请下载原始代码包核查。</p>
+                        <p v-else style="color: #909399; font-size: 13px;">请下载原始提交包查看完整结构化材料。</p>
                       </el-collapse-item>
                     </el-collapse>
                   </section>
@@ -1541,6 +1541,8 @@ const assignmentDetailRubric = computed(() => {
 const selectedSubmission = ref(null);
 const assignmentStats = ref(null);
 const report = ref(null);
+const reviewBlockedByProcess = computed(() => Boolean(report.value?.aiProcessStatus)
+  && !["success", "skipped"].includes(report.value.aiProcessStatus));
 const loadedReportId = ref(null);
 const savedReportReview = ref(false);
 const viewingReviewHistory = ref(false);
@@ -3188,8 +3190,15 @@ function enrichManualCriteria(rows, refMaterials) {
 
 function aiInteractionAlertType(status) {
   if (status === "valid") return "success";
-  if (status === "corrupted") return "error";
+  if (["corrupted", "too_large", "read_error"].includes(status)) return "error";
   return "warning";
+}
+
+function aiMaterialFileLabel(file) {
+  if (file.status === "too_large") return "超过材料限制";
+  if (file.status === "uncertain") return "JSON 可解析，过程证据待确认";
+  if (!file.valid_json) return "JSON 无法解析";
+  return `识别 ${file.record_count ?? file.message_count ?? 0} 条过程记录`;
 }
 
 async function loadReportHistory() {

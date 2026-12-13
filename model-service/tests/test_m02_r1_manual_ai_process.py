@@ -194,7 +194,7 @@ class M02R1ManualAiProcessTests(unittest.IsolatedAsyncioTestCase):
             "assignment_context": {"language": "java"},
         }
         for label, ai_proc, expected_status in [
-            ("R09_not_submitted", {"submitted": False, "total_json_files": 0, "valid_json_files": 0, "message_count": 0, "files": []}, "not_submitted"),
+            ("R09_not_submitted", {"parser_version": 2, "submitted": False, "total_json_files": 0, "valid_json_files": 0, "message_count": 0, "files": []}, "not_submitted"),
             ("R10_corrupted", {"submitted": True, "total_json_files": 1, "valid_json_files": 0, "message_count": 0, "files": [{"path": "bad.json", "valid_json": False}]}, "corrupted"),
         ]:
             with self.subTest(label=label):

@@ -90,6 +90,43 @@ class ZipStructureServiceTests {
     }
 
     @Test
+    void keepsStructuredProcessRecordsAndSeparatesUnrelatedAndUnreadableJson() throws Exception {
+        JsonNode material = analyze(Map.of("src/Main.java", "class Main {}",
+                "AI过程记录.json", "\ufeff{\"记录\":[{\"提示词\":\"如何核验\",\"AI 输出摘要\":\"建议\",\"学生核验动作\":\"运行\",\"对应代码位置\":[\"src/Main.java\"]}]}",
+                "notes/ai-process-log.json", "{\"nested\":{\"阶段记录\":[{\"prompt\":\"p\",\"aiSuggestion\":\"a\",\"studentModification\":\"b\"}]}}",
+                "notes/dialogue.json", "[{\"role\":\"assistant\",\"content\":\"response\"},{\"prompt\":\"another\",\"response\":\"answer\"}]",
+                "package.json", "{\"scripts\":{\"prompt\":\"build\"}}",
+                "settings.json", "{\"database\":{\"port\":3306}}",
+                "node_modules/ai-process-log.json", "{\"prompt\":\"ignored\"}",
+                "ai-original.json", "{\"eventLog\": [{\"x\": \"unfamiliar format\"}]}",
+                "chat-broken.json", "{\"messages\":"), "java").path("ai_process");
+        assertThat(material.path("parser_version").asInt()).isEqualTo(2);
+        assertThat(material.path("archive_sha256").asText()).hasSize(64);
+        assertThat(material.path("record_count").asInt()).isEqualTo(4);
+        assertThat(material.path("total_json_files").asInt()).isEqualTo(5);
+        assertThat(material.path("unrelated_json_files").asInt()).isEqualTo(2);
+        var byName = new java.util.HashMap<String, JsonNode>();
+        material.path("files").forEach(n -> byName.put(n.path("path").asText(), n));
+        assertThat(byName.get("AI过程记录.json").path("structured_evidence").path("记录").get(0).path("对应代码位置").get(0).asText())
+                .isEqualTo("src/Main.java");
+        assertThat(byName.get("notes/ai-process-log.json").path("structured_evidence").toString()).contains("studentModification", "aiSuggestion");
+        assertThat(byName.get("ai-original.json").path("status").asText()).isEqualTo("uncertain");
+        assertThat(byName.get("chat-broken.json").path("status").asText()).isEqualTo("malformed");
+    }
+
+    @Test
+    void retainsOversizedMaterialAndDoesNotPromoteMarkdownToJsonEvidence() throws Exception {
+        JsonNode large = analyze(Map.of("src/Main.java", "class Main {}", "chat.json", "x".repeat(1_048_577)), "java").path("ai_process");
+        assertThat(large.path("submitted").asBoolean()).isTrue();
+        assertThat(large.path("files").get(0).path("status").asText()).isEqualTo("too_large");
+        assertThat(large.path("files").get(0).path("size").asLong()).isEqualTo(1_048_577);
+        assertThat(large.path("files").get(0).has("structured_evidence")).isFalse();
+        JsonNode markdownOnly = analyze(Map.of("src/Main.java", "class Main {}", "AI交互记录.md", "自述核验"), "java").path("ai_process");
+        assertThat(markdownOnly.path("submitted").asBoolean()).isFalse();
+        assertThat(markdownOnly.path("total_json_files").asInt()).isZero();
+    }
+
+    @Test
     void analyzesZipWhoseChineseEntryNamesUseGbk() throws Exception {
         Path zip = tempDir.resolve("homework.zip");
         try (OutputStream output = Files.newOutputStream(zip);

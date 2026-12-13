@@ -8,9 +8,14 @@ import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.expr.ObjectCreationExpr;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.core.StreamReadConstraints;
+import com.fasterxml.jackson.core.exc.StreamConstraintsException;
 import com.rainexis.backend.common.BusinessException;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.charset.Charset;
@@ -19,8 +24,13 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.MalformedInputException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.Files;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
@@ -63,6 +73,18 @@ public class ZipStructureService {
     );
     private static final long MAX_TOTAL_UNCOMPRESSED = 100L * 1024 * 1024;
     private static final long MAX_SINGLE_FILE = 1024L * 1024;
+    public static final int AI_MATERIAL_VERSION = 2;
+    private static final int MAX_AI_CANDIDATES = 64;
+    private static final long MAX_RETAINED_AI_BYTES = MAX_SINGLE_FILE;
+    private static final Set<String> CONFIG_JSON = Set.of("package.json", "package-lock.json", "npm-shrinkwrap.json",
+            "composer.json", "composer.lock", "tsconfig.json", "jsconfig.json", "launch.json", "settings.json",
+            "manifest.json", "appsettings.json", "config.json", "configuration.json", "schema.json");
+    private static final Pattern AI_FILENAME = Pattern.compile("(?:^|[-_. ])(?:ai|chat|conversation|dialogue|interaction|messages|chatgpt)(?:[-_. ]|$)");
+    private static final Set<String> PROMPT_KEYS = Set.of("prompt", "question", "userprompt", "提示词", "用户提问", "提问");
+    private static final Set<String> PROCESS_KEYS = Set.of("aisuggestion", "airesponse", "aioutput", "aisummary", "ai输出摘要", "ai建议",
+            "studentverification", "studentmodification", "verificationresult", "verificationmethod", "studentdecision",
+            "学生核验动作", "核验结果", "核验方法", "建议核验方法", "学生修改", "修改过程", "采纳情况", "取舍说明");
+    private static final Pattern PROCESS_HINT = Pattern.compile("(?:ai[-_ ]?(?:助手|过程|交互|建议|生成|辅助|prompt|output|assistant)|大模型|chatgpt|copilot|(?:model|assistant)(?:response|output)|conversation|dialogue)", Pattern.CASE_INSENSITIVE);
     private static final List<Charset> CODE_CHARSETS = List.of(
             StandardCharsets.UTF_8,
             Charset.forName("GB18030"),
@@ -71,9 +93,12 @@ public class ZipStructureService {
             Charset.forName("ISO-8859-1")
     );
     private final ObjectMapper objectMapper;
+    private final ObjectMapper materialMapper;
 
     public ZipStructureService(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
+        this.materialMapper = objectMapper.copy().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+        this.materialMapper.getFactory().setStreamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(64).build());
     }
 
     /** 分析ZIP文件：遍历条目 → 过滤代码文件 → 读取内容 → 生成结构JSON和依赖图 */
@@ -82,60 +107,70 @@ public class ZipStructureService {
     }
 
     public StructureResult analyze(Path zipPath, String language, Map<String, Object> rubric, Map<String, Object> scopeConfig, String requirements) {
+        return analyze(zipPath, language, rubric, scopeConfig, requirements, false);
+    }
+
+    StructureResult analyzeLegacyRetry(Path zipPath, String language) {
+        return analyze(zipPath, language, Map.of(), Map.of(), "", true);
+    }
+
+    private StructureResult analyze(Path zipPath, String language, Map<String, Object> rubric, Map<String, Object> scopeConfig,
+                                    String requirements, boolean compareLegacy) {
         try {
-            return analyzeWithCharset(zipPath, language, StandardCharsets.UTF_8, rubric, scopeConfig, requirements);
+            return analyzeWithCharset(zipPath, language, StandardCharsets.UTF_8, rubric, scopeConfig, requirements, compareLegacy);
         } catch (BusinessException ex) {
             if (isMalformedZipNameError(ex)) {
-                return analyzeWithCharset(zipPath, language, Charset.forName("GBK"), rubric, scopeConfig, requirements);
+                return analyzeWithCharset(zipPath, language, Charset.forName("GBK"), rubric, scopeConfig, requirements, compareLegacy);
             }
             throw ex;
         }
     }
 
-    private StructureResult analyzeWithCharset(Path zipPath, String language, Charset zipCharset, Map<String, Object> rubric, Map<String, Object> scopeConfig, String requirements) {
+    private StructureResult analyzeWithCharset(Path zipPath, String language, Charset zipCharset, Map<String, Object> rubric,
+                                               Map<String, Object> scopeConfig, String requirements, boolean compareLegacy) {
         List<Map<String, Object>> files = new ArrayList<>();
-        List<Map<String, Object>> aiProcessFiles = new ArrayList<>();
+        AiMaterials aiMaterials = new AiMaterials();
+        List<Map<String, Object>> legacyAiFiles = new ArrayList<>();
         List<Map<String, Object>> scanInventory = new ArrayList<>();
         List<String> warnings = new ArrayList<>();
         long[] totalSize = {0L};
-        try (ZipInputStream zip = new ZipInputStream(java.nio.file.Files.newInputStream(zipPath), zipCharset)) {
+        MessageDigest digest = newArchiveDigest();
+        try (DigestInputStream input = new DigestInputStream(Files.newInputStream(zipPath), digest);
+             ZipInputStream zip = new ZipInputStream(input, zipCharset)) {
             ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {
                 String entryName = normalizeZipPath(entry.getName());
                 if (entry.isDirectory() || entryName.isBlank()) {
                     continue;
                 }
-                if (inBlacklistedDirectory(entryName)) {
-                    scanInventory.add(ScoringScopeService.entry(entryName, CodeEvidenceService.language(entryName), "excluded", ScoringScopeService.defaultExclusion(entryName, "")));
-                    continue;
-                }
+                boolean excluded = inBlacklistedDirectory(entryName);
                 String extension = extensionOf(entryName);
                 ByteArrayOutputStream buffer = new ByteArrayOutputStream();
                 byte[] chunk = new byte[8192];
                 int read;
+                long entrySize = 0;
                 while ((read = zip.read(chunk)) != -1) {
+                    entrySize += read;
                     totalSize[0] += read;
                     if (totalSize[0] > MAX_TOTAL_UNCOMPRESSED) {
                         throw BusinessException.badRequest("ZIP 解压后总大小不能超过 100MB");
                     }
-                    if (buffer.size() <= MAX_SINGLE_FILE) {
+                    if (!excluded && buffer.size() <= MAX_SINGLE_FILE) {
                         buffer.write(chunk, 0, read);
                     }
                 }
+                if (excluded) {
+                    scanInventory.add(ScoringScopeService.entry(entryName, CodeEvidenceService.language(entryName), "excluded", ScoringScopeService.defaultExclusion(entryName, "")));
+                    continue;
+                }
                 if (AI_PROCESS_EXTENSIONS.contains(extension)) {
-                    if (buffer.size() > MAX_SINGLE_FILE) {
-                        warnings.add("跳过超过 1MB 的 AI 交互 JSON 文件: " + entryName);
-                        continue;
-                    }
-                    DecodedContent decoded = decodeCodeContent(buffer.toByteArray());
-                    if (!StandardCharsets.UTF_8.equals(decoded.charset())) {
-                        warnings.add("AI 交互 JSON 已从 " + decoded.charset().displayName() + " 转为 UTF-8: " + entryName);
-                    }
-                    Map<String, Object> interaction = aiProcessFile(entryName, buffer.size(), decoded);
                     String basename = entryName.substring(entryName.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
-                    boolean namedInteraction = basename.matches(".*(?:^|[-_.])(?:ai|chat|conversation|dialogue|interaction|messages)(?:[-_.]|$).*") || basename.contains("交互");
-                    if (((Number) interaction.get("message_count")).intValue() > 0 || namedInteraction) aiProcessFiles.add(interaction);
-                    else scanInventory.add(ScoringScopeService.entry(entryName, "json", "context", "auxiliary_file"));
+                    if (compareLegacy && buffer.size() <= MAX_SINGLE_FILE) {
+                        legacyMaterial(entryName, basename, buffer, legacyAiFiles, scanInventory);
+                    }
+                    if (!aiMaterials.inspect(entryName, basename, entrySize, buffer) && !compareLegacy) {
+                        scanInventory.add(ScoringScopeService.entry(entryName, "json", "context", "auxiliary_file"));
+                    }
                     continue;
                 }
                 if (!CODE_EXTENSIONS.contains(extension) && !List.of("", ".txt").contains(extension)) {
@@ -172,6 +207,7 @@ public class ZipStructureService {
                 file.put("content", decoded.content());
                 files.add(file);
             }
+            input.transferTo(OutputStream.nullOutputStream());
         } catch (BusinessException ex) {
             throw ex;
         } catch (IOException | IllegalArgumentException ex) {
@@ -206,7 +242,10 @@ public class ZipStructureService {
         root.put("structure_summary", buildSummary(files));
         root.put("file_tree", files);
         root.put("scan_inventory", scanInventory);
-        root.put("ai_process", buildAiProcessPayload(aiProcessFiles));
+        Map<String, Object> aiProcess = aiMaterials.payload();
+        aiProcess.put("archive_sha256", HexFormat.of().formatHex(digest.digest()));
+        root.put("ai_process", aiProcess);
+        if (compareLegacy) root.put("legacy_ai_process", legacyAiProcessPayload(legacyAiFiles));
         Map<String, Object> scoped = ScoringScopeService.prepare(root, rubric, language, scopeConfig, requirements);
         root.put("scoring_scope", scoped.get("scoring_scope"));
         root.put("dependency_graph", buildDependencyGraph(ScoringScopeService.maps(scoped.get("file_tree"))));
@@ -216,6 +255,22 @@ public class ZipStructureService {
             return new StructureResult(objectMapper.writeValueAsString(root), files.size(), effectiveLanguage);
         } catch (Exception ex) {
             throw new BusinessException(500, "结构化 JSON 生成失败: " + ex.getMessage());
+        }
+    }
+
+    static String archiveHash(Path path) throws IOException {
+        MessageDigest digest = newArchiveDigest();
+        try (DigestInputStream input = new DigestInputStream(Files.newInputStream(path), digest)) {
+            input.transferTo(OutputStream.nullOutputStream());
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static MessageDigest newArchiveDigest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException(ex);
         }
     }
 
@@ -283,7 +338,140 @@ public class ZipStructureService {
         return CodeEvidenceService.language("source" + extension);
     }
 
-    private Map<String, Object> aiProcessFile(String path, int size, DecodedContent decoded) {
+    private void legacyMaterial(String path, String basename, ByteArrayOutputStream bytes, List<Map<String, Object>> legacyFiles,
+                                List<Map<String, Object>> inventory) {
+        DecodedContent decoded = decodeCodeContent(bytes.toByteArray());
+        Map<String, Object> interaction = legacyAiProcessFile(path, bytes.size(), decoded);
+        boolean named = basename.matches(".*(?:^|[-_.])(?:ai|chat|conversation|dialogue|interaction|messages)(?:[-_.]|$).*")
+                || basename.contains("交互");
+        if (((Number) interaction.get("message_count")).intValue() > 0 || named) {
+            // A truncated legacy manifest cannot prove equality with an old fingerprint.
+            if (legacyFiles.size() <= MAX_AI_CANDIDATES && legacyFiles.stream().mapToLong(f -> ((Number) f.get("size")).longValue()).sum() <= MAX_RETAINED_AI_BYTES) {
+                legacyFiles.add(interaction);
+            }
+        } else {
+            inventory.add(ScoringScopeService.entry(path, "json", "context", "auxiliary_file"));
+        }
+    }
+
+    private final class AiMaterials {
+        private final List<Map<String, Object>> candidates = new ArrayList<>();
+        private int scanned;
+        private int unrelated;
+        private int omitted;
+        private long retained;
+
+        boolean inspect(String path, String basename, long size, ByteArrayOutputStream bytes) {
+            scanned++;
+            if (CONFIG_JSON.contains(basename) || basename.endsWith("-lock.json")) {
+                unrelated++;
+                return false;
+            }
+            if (candidates.size() == MAX_AI_CANDIDATES) {
+                omitted++;
+                return true;
+            }
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("path", path);
+            entry.put("size", size);
+            entry.put("valid_json", false);
+            entry.put("record_count", 0);
+            entry.put("message_count", 0);
+            if (size > MAX_SINGLE_FILE) {
+                entry.put("status", "too_large");
+            } else {
+                DecodedContent decoded = decodeCodeContent(bytes.toByteArray());
+                entry.put("encoding", decoded.charset().displayName());
+                String content = decoded.content();
+                if (content.startsWith("\ufeff")) content = content.substring(1);
+                boolean named = AI_FILENAME.matcher(basename).find() || basename.contains("交互") || basename.contains("ai过程");
+                try {
+                    JsonNode parsed = materialMapper.readTree(content);
+                    if (parsed == null || parsed.isMissingNode()) {
+                        entry.put("status", "malformed");
+                    } else {
+                        entry.put("valid_json", true);
+                        int records = countProcessRecords(parsed);
+                        entry.put("record_count", records);
+                        entry.put("message_count", records);
+                        if (records == 0 && !named && !hasProcessHint(parsed)) {
+                            unrelated++;
+                            return false;
+                        }
+                        entry.put("status", records > 0 ? "valid" : "uncertain");
+                        if (parsed.isContainerNode() && !parsed.isEmpty() && retained + bytes.size() <= MAX_RETAINED_AI_BYTES) {
+                            retained += bytes.size();
+                            entry.put("structured_evidence", parsed);
+                            if (records > 0) entry.put("conversation_preview", aiJsonPreview(materialMapper.convertValue(parsed, Object.class)));
+                        } else if (!parsed.isEmpty()) {
+                            entry.put("evidence_omitted", true);
+                        }
+                    }
+                } catch (StreamConstraintsException ex) {
+                    entry.put("status", "too_large");
+                } catch (IOException ex) {
+                    entry.put("status", "malformed");
+                }
+            }
+            candidates.add(entry);
+            return true;
+        }
+
+        Map<String, Object> payload() {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("parser_version", AI_MATERIAL_VERSION);
+            payload.put("submitted", !candidates.isEmpty() || omitted > 0);
+            payload.put("total_json_files", candidates.size() + omitted);
+            payload.put("valid_json_files", candidates.stream().filter(f -> Boolean.TRUE.equals(f.get("valid_json"))).count());
+            int records = candidates.stream().mapToInt(f -> (Integer) f.get("record_count")).sum();
+            payload.put("record_count", records);
+            payload.put("message_count", records);
+            payload.put("scanned_json_files", scanned);
+            payload.put("unrelated_json_files", unrelated);
+            payload.put("candidate_omitted_files", omitted);
+            payload.put("files", candidates);
+            return payload;
+        }
+    }
+
+    private static boolean hasProcessHint(JsonNode node) {
+        if (node.isObject()) {
+            var names = node.fieldNames();
+            while (names.hasNext()) {
+                String name = names.next();
+                if (PROMPT_KEYS.contains(name.toLowerCase(Locale.ROOT)) || PROCESS_HINT.matcher(name).find()) return true;
+            }
+        } else if (node.isTextual()) {
+            String value = node.asText();
+            if (PROCESS_HINT.matcher(value.substring(0, Math.min(value.length(), 512))).find()) return true;
+        }
+        for (JsonNode child : node) {
+            if (hasProcessHint(child)) return true;
+        }
+        return false;
+    }
+
+    private static int countProcessRecords(JsonNode node) {
+        if (node.isObject()) {
+            Set<String> keys = new java.util.HashSet<>();
+            node.fields().forEachRemaining(field -> {
+                if (!field.getValue().isNull() && (!field.getValue().isTextual() || !field.getValue().asText().isBlank())) {
+                    keys.add(field.getKey().toLowerCase(Locale.ROOT).replaceAll("[\\s_-]+", ""));
+                }
+            });
+            boolean prompt = keys.stream().anyMatch(PROMPT_KEYS::contains);
+            long process = keys.stream().filter(PROCESS_KEYS::contains).count();
+            if (keys.contains("role") && (keys.contains("content") || keys.contains("text") || keys.contains("message"))
+                    || prompt && (process > 0 || keys.contains("answer") || keys.contains("response")) || process >= 2) {
+                return 1;
+            }
+        }
+        int nested = 0;
+        for (JsonNode child : node) nested += countProcessRecords(child);
+        return nested;
+    }
+
+    private Map<String, Object> legacyAiProcessFile(String path, int size, DecodedContent decoded) {
         Map<String, Object> file = new LinkedHashMap<>();
         file.put("path", path);
         file.put("size", size);
@@ -302,7 +490,7 @@ public class ZipStructureService {
         return file;
     }
 
-    private Map<String, Object> buildAiProcessPayload(List<Map<String, Object>> files) {
+    private Map<String, Object> legacyAiProcessPayload(List<Map<String, Object>> files) {
         int validCount = 0;
         int messageCount = 0;
         for (Map<String, Object> file : files) {

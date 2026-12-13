@@ -107,7 +107,7 @@ export function reportRiskWarnings(report, dimensionScores = []) {
     warnings.push("AST 规则证据存在解析未验证或语法待复核项（AST 证据仅作核验辅助，不单独计分）。");
   }
   if (report.aiProcessStatus === "failed") {
-    warnings.push("AI 过程性应用评分失败（已保留源码评分结果），可点击“仅重试失败阶段”补评或人工调整。");
+    warnings.push("AI 过程性应用评分失败，请核对原因后选择“仅重试失败阶段”。通过校验的源码评分结果可保留。");
   }
   const pendingManual = dimensionScores.filter(
     (row) => isManualDimensionRow(row) && (row?.manual_review_status !== "completed" || !hasNumericScore(row?.score))

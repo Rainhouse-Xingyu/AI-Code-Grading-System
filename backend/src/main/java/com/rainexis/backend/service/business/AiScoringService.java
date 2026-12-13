@@ -140,6 +140,10 @@ public class AiScoringService {
     private final java.util.concurrent.ConcurrentHashMap<Long, Object> taskLocks = new java.util.concurrent.ConcurrentHashMap<>();
     private final RuntimeConfigService runtimeConfigService;
     @Autowired(required = false)
+    private FileStorageService fileStorageService;
+    @Autowired(required = false)
+    private ZipStructureService zipStructureService;
+    @Autowired(required = false)
     private TAiCallUsageMapper callUsageMapper;
     @Autowired(required = false)
     private TAiStageResultMapper stageResultMapper;
@@ -567,7 +571,13 @@ public class AiScoringService {
             if (structure == null) {
                 throw BusinessException.badRequest("提交尚未完成 ZIP 预处理");
             }
-            String rawStructureJson = structure.getStructureJson();
+            boolean allowStageReuse = RETRY_MODE_FAILED_STAGES.equals(task.getRetryMode())
+                    || (task.getRetryCount() != null && task.getRetryCount() > 0 && !RETRY_MODE_FULL.equals(task.getRetryMode()));
+            String cachedStructureJson = structure.getStructureJson();
+            MaterialRefresh refresh = rubricDimensions(autoAiProcessRubricJson(rubric.getRubricJson())).isEmpty()
+                    ? new MaterialRefresh(cachedStructureJson, null)
+                    : refreshProcessMaterials(task, submission, structure, allowStageReuse);
+            String rawStructureJson = refresh.structureJson();
             String sourceRubricJson = sourceRubricJson(rubric.getRubricJson());
             String rubricHash = computeRubricHash(rubric.getRubricJson());
             String sourceHash = computeSourceHash(rawStructureJson);
@@ -577,6 +587,10 @@ public class AiScoringService {
             List<Map<String, Object>> scoringFiles = ScoringScopeService.maps(scopedStructureMap.get("file_tree"));
             String currentScopeId = ScoringScopeService.text(currentScope.get("scope_id"));
 
+            if (refresh.previousSourceHash() != null && !currentScopeId.equals(task.getScopeId())) {
+                throw BusinessException.conflict("原提交评分范围已变化，无法仅重试，请发起完整重新评分");
+            }
+
             if (task.getRoundNo() == null || task.getRoundNo() <= 0) {
                 task.setRoundNo(1);
             }
@@ -584,11 +598,28 @@ public class AiScoringService {
             task.setSourceHash(sourceHash);
             task.setScopeId(currentScopeId);
 
-            boolean allowStageReuse = RETRY_MODE_FAILED_STAGES.equals(task.getRetryMode())
-                    || (task.getRetryCount() != null && task.getRetryCount() > 0 && !RETRY_MODE_FULL.equals(task.getRetryMode()));
             CombinedScoringState state = allowStageReuse
-                    ? restoreVerifiedReusableState(task, sourceRubricJson, rubric.getRubricJson(), rubricHash, sourceHash, currentScope, scoringFiles)
+                    ? restoreVerifiedReusableState(task, sourceRubricJson, rubric.getRubricJson(), rubricHash,
+                        refresh.previousSourceHash() == null ? sourceHash : refresh.previousSourceHash(), currentScope, scoringFiles,
+                        refresh.previousSourceHash() != null)
                     : new CombinedScoringState();
+            if (refresh.previousSourceHash() != null) {
+                TAiReport previousReport = latestReport(task);
+                if (!SCORING_SUCCESS.equals(state.llmStatus()) && previousReport != null
+                        && SCORING_SUCCESS.equals(previousReport.getLlmStatus())) {
+                    throw BusinessException.conflict("未找到可核验的历史源码阶段，请发起完整重新评分");
+                }
+                state.aiProcessStatus(SCORING_PENDING);
+                state.aiProcessResult(null);
+                logProgress(task, SCORING_SUCCESS.equals(state.llmStatus())
+                        ? "原始 ZIP 材料已重新解析，源码阶段通过历史指纹及范围校验，继续仅重试 AI 过程阶段"
+                        : "原始 ZIP 材料已重新解析，未找到可复用的完整源码阶段");
+            }
+            if (!rawStructureJson.equals(cachedStructureJson)) {
+                structureMapper.update(null, new LambdaUpdateWrapper<TProjectStructure>()
+                        .eq(TProjectStructure::getId, structure.getId())
+                        .set(TProjectStructure::getStructureJson, rawStructureJson));
+            }
             state.rubricHash(rubricHash);
             state.sourceHash(sourceHash);
             state.scopeId(currentScopeId);
@@ -2237,8 +2268,8 @@ public class AiScoringService {
         }
         List<Map<String, Object>> sourceDimensions = rubricDimensions(sourceRubricJson(rubric.getRubricJson()));
         List<Map<String, Object>> manualDimensions = manualReviewDimensions(rubric.getRubricJson());
-        BigDecimal autoMaxScore = maxScoreOf(sourceDimensions).add(maxScoreOf(rubricDimensions(autoAiProcessRubricJson(rubric.getRubricJson()))))
-                .setScale(2, RoundingMode.HALF_UP);
+        BigDecimal processMax = maxScoreOf(rubricDimensions(autoAiProcessRubricJson(rubric.getRubricJson())));
+        BigDecimal autoMaxScore = maxScoreOf(sourceDimensions).add(processMax).setScale(2, RoundingMode.HALF_UP);
         BigDecimal manualMaxScore = maxScoreOf(manualDimensions).setScale(2, RoundingMode.HALF_UP);
         BigDecimal llmScore = SCORING_SUCCESS.equals(state.llmStatus()) ? resultScore(state.llmResult()) : null;
         BigDecimal aiProcessScore = (SCORING_SUCCESS.equals(state.aiProcessStatus())
@@ -2290,6 +2321,7 @@ public class AiScoringService {
         scoreDetails.put("llm_score", llmScore == null ? "" : llmScore);
         scoreDetails.put("keyword_score", "");
         scoreDetails.put("ai_process_score", aiProcessScore == null ? "" : aiProcessScore);
+        scoreDetails.put("ai_process_max_score", processMax);
         scoreDetails.put("auto_score", sourceSemantic == null && aiProcessScore == null ? ""
                 : (sourceSemantic == null ? BigDecimal.ZERO : sourceSemantic).add(aiProcessScore == null ? BigDecimal.ZERO : aiProcessScore));
         scoreDetails.put("auto_max_score", autoMaxScore);
@@ -2331,7 +2363,7 @@ public class AiScoringService {
         report.setScoreDetailJson(objectMapper.writeValueAsString(dimensionScores));
         report.setFileAnalysisJson(objectMapper.writeValueAsString(state.llmResult() == null ? List.of() : state.llmResult().getOrDefault("file_analysis", List.of())));
         report.setTokenUsage(combinedTokenUsage(callbackPayload, state));
-        report.setReportMarkdown(combinedMarkdown(state, sourceSemantic, autoMaxScore, manualScore, manualMaxScore, finalScore, manualDimensions, dimensionScores));
+        report.setReportMarkdown(combinedMarkdown(state, sourceSemantic, autoMaxScore, processMax, manualScore, manualMaxScore, finalScore, manualDimensions, dimensionScores));
         report.setSuggestion(objectMapper.writeValueAsString(scoreDetails));
         if (report.getCreatedAt() == null) {
             report.setCreatedAt(LocalDateTime.now());
@@ -2600,6 +2632,7 @@ public class AiScoringService {
     private String combinedMarkdown(CombinedScoringState state,
                                     BigDecimal sourceSemantic,
                                     BigDecimal autoMax,
+                                    BigDecimal processMax,
                                     BigDecimal manualScore,
                                     BigDecimal manualMax,
                                     BigDecimal finalScore,
@@ -2610,7 +2643,7 @@ public class AiScoringService {
         builder.append("## 评分状态\n\n");
         builder.append("- 大模型评分: ").append(statusText(state.llmStatus())).append(scoreSuffix(state.llmResult())).append("\n");
         builder.append("- 语言与 AST 证据校验: ").append(statusText(state.keywordStatus())).append("（辅助核验，不单独计分）\n");
-        builder.append("- AI过程性应用: ").append(statusText(state.aiProcessStatus())).append(aiProcessStatusNote(state.aiProcessResult())).append("\n");
+        builder.append("- AI过程性应用: ").append(statusText(state.aiProcessStatus())).append(aiProcessStatusNote(state, processMax)).append("\n");
         if (!manualDimensions.isEmpty()) {
             builder.append("- 教师人工评分项: ").append(manualScore == null ? "待教师评分" : "已完成（" + manualScore + "/" + manualMax + "）").append("（")
                     .append(manualDimensions.stream().map(item -> String.valueOf(item.getOrDefault("name", "人工评分项"))).reduce((a, b) -> a + "、" + b).orElse("人工评分项"))
@@ -2634,7 +2667,7 @@ public class AiScoringService {
         builder.append(state.llmResult() == null ? "大模型评分尚无可展示结果。\n\n" : state.llmResult().getOrDefault("report_markdown", "").toString()).append("\n\n");
         builder.append(state.keywordResult() == null ? "## 语言与 AST 规则证据\n\n规则证据暂不可用，请结合源码复核；不影响语义分数。\n" : state.keywordResult().getOrDefault("report_markdown", "").toString()).append("\n\n");
         builder.append("## AI过程性应用\n\n");
-        builder.append(state.aiProcessResult() == null ? "AI过程性应用评分由教师人工完成。\n" : state.aiProcessResult().getOrDefault("report_markdown", "").toString()).append("\n");
+        builder.append(state.aiProcessResult() == null ? "AI过程性应用尚无可展示结果。\n" : state.aiProcessResult().getOrDefault("report_markdown", "").toString()).append("\n");
         if (!manualDimensions.isEmpty()) {
             builder.append("\n## 教师人工评分项\n\n");
             for (Map<String, Object> row : dimensionScores) {
@@ -2652,7 +2685,17 @@ public class AiScoringService {
         return builder.toString();
     }
 
-    private String aiProcessStatusNote(Map<String, Object> result) {
+    private String aiProcessStatusNote(CombinedScoringState state, BigDecimal maximum) {
+        Map<String, Object> result = state.aiProcessResult();
+        if (maximum.signum() > 0 && !SCORING_SUCCESS.equals(state.aiProcessStatus())) {
+            var reference = result == null ? Map.of() : ScoringScopeService.map(result.get("interaction_reference"));
+            String evidence = reference.isEmpty() ? "材料状态待核对" : "候选 JSON " + reference.getOrDefault("total_json_files", 0) + " 份";
+            Object calls = result == null ? null : result.get("model_call_count");
+            String model = calls instanceof Number n ? "模型调用 " + n + " 次" : "模型调用待核对";
+            String retry = SCORING_FAILED.equals(state.aiProcessStatus()) && SCORING_SUCCESS.equals(state.llmStatus())
+                    ? "，可仅重试失败阶段，复用仍需校验" : "";
+            return "（满分 " + maximum.stripTrailingZeros().toPlainString() + " 分，" + evidence + "，" + model + retry + "）";
+        }
         if (result == null) return "";
         Object skipReason = result.get("skip_reason");
         if (skipReason != null && !skipReason.toString().isBlank()) {
@@ -4021,7 +4064,11 @@ public class AiScoringService {
                     .thenComparing(m -> ScoringScopeService.text(m.get("sha256"))));
             Map<String, Object> snapshot = new java.util.TreeMap<>();
             snapshot.put("files", files);
-            if (parsed.get("ai_process") != null) {
+            if (parsed.get("ai_process") instanceof Map<?, ?> aiMaterial) {
+                var material = new LinkedHashMap<>(aiMaterial);
+                material.remove("read_error");
+                snapshot.put("ai_process", material);
+            } else if (parsed.get("ai_process") != null) {
                 snapshot.put("ai_process", parsed.get("ai_process"));
             }
             ObjectMapper stable = new ObjectMapper().enable(com.fasterxml.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
@@ -4029,6 +4076,67 @@ public class AiScoringService {
         } catch (Exception ex) {
             return ScoringScopeService.hash(structureJson);
         }
+    }
+
+    private record MaterialRefresh(String structureJson, String previousSourceHash) {}
+
+    private MaterialRefresh refreshProcessMaterials(TAiTask task, TSubmission submission, TProjectStructure structure,
+                                                    boolean allowReuse) throws Exception {
+        String cachedJson = structure.getStructureJson();
+        if (fileStorageService == null || zipStructureService == null) return new MaterialRefresh(cachedJson, null);
+        Map<String, Object> cached = objectMapper.readValue(cachedJson, new TypeReference<>() {});
+        Map<String, Object> material = ScoringScopeService.map(cached.get("ai_process"));
+        boolean explicitRetry = allowReuse && task.getRetryCount() != null && task.getRetryCount() > 0;
+        boolean currentParser = numberValue(material.get("parser_version")) == ZipStructureService.AI_MATERIAL_VERSION;
+        boolean fullRegrade = RETRY_MODE_FULL.equals(task.getRetryMode()) && task.getRoundNo() != null && task.getRoundNo() > 1;
+        if (currentParser && !explicitRetry && !fullRegrade && !Boolean.TRUE.equals(material.get("read_error"))) {
+            return new MaterialRefresh(cachedJson, null);
+        }
+
+        String priorHash = task.getSourceHash();
+        String cachedHash = computeSourceHash(cachedJson);
+        try {
+            var zip = fileStorageService.originalSubmissionZip(submission.getFileUrl());
+            if (currentParser) {
+                String storedArchive = ScoringScopeService.text(material.get("archive_sha256"));
+                if (hasText(storedArchive) && storedArchive.equals(ZipStructureService.archiveHash(zip))) {
+                    String bridge = ScoringScopeService.text(cached.get("verified_legacy_source_hash"));
+                    if (Boolean.TRUE.equals(material.get("read_error"))) {
+                        material.remove("read_error");
+                        cached.put("ai_process", material);
+                        cachedJson = objectMapper.writeValueAsString(cached);
+                    }
+                    return new MaterialRefresh(cachedJson, hasText(bridge) && bridge.equals(priorHash) ? bridge : null);
+                }
+                if (explicitRetry) {
+                    throw BusinessException.conflict("原始 ZIP 与评分时的文件不一致，无法仅重试，请发起完整重新评分");
+                }
+                return new MaterialRefresh(zipStructureService.analyze(zip, submission.getLanguage()).structureJson(), null);
+            }
+            Map<String, Object> fresh = objectMapper.readValue(
+                    zipStructureService.analyzeLegacyRetry(zip, submission.getLanguage()).structureJson(), new TypeReference<>() {});
+            Object legacyMaterial = fresh.remove("legacy_ai_process");
+            if (!explicitRetry) return new MaterialRefresh(objectMapper.writeValueAsString(fresh), null);
+
+            Map<String, Object> replay = new LinkedHashMap<>(fresh);
+            replay.put("ai_process", legacyMaterial);
+            if (!hasText(priorHash) || !cachedHash.equals(priorHash)
+                    || !cachedHash.equals(computeSourceHash(objectMapper.writeValueAsString(replay)))) {
+                throw BusinessException.conflict("原始 ZIP 无法通过历史源码与材料指纹校验，请发起完整重新评分");
+            }
+            cached.put("ai_process", fresh.get("ai_process"));
+            cached.put("verified_legacy_source_hash", priorHash);
+            return new MaterialRefresh(objectMapper.writeValueAsString(cached), priorHash);
+        } catch (BusinessException ex) {
+            if (ex.getCode() == 409) throw ex;
+        } catch (java.io.IOException ex) {
+            // A storage/parse failure is distinct from confirmed absence. Retain the cached source.
+        }
+        Map<String, Object> readError = new LinkedHashMap<>(material);
+        readError.put("read_error", true);
+        cached.put("ai_process", readError);
+        return new MaterialRefresh(objectMapper.writeValueAsString(cached),
+                explicitRetry && cachedHash.equals(priorHash) ? priorHash : null);
     }
 
     /**
@@ -4042,6 +4150,12 @@ public class AiScoringService {
                                                               String sourceHash,
                                                               Map<String, Object> currentScope,
                                                               List<Map<String, Object>> scoringFiles) throws Exception {
+        return restoreVerifiedReusableState(task, sourceRubricJson, fullRubricJson, rubricHash, sourceHash, currentScope, scoringFiles, false);
+    }
+
+    private CombinedScoringState restoreVerifiedReusableState(TAiTask task, String sourceRubricJson, String fullRubricJson,
+                                                              String rubricHash, String sourceHash, Map<String, Object> currentScope,
+                                                              List<Map<String, Object>> scoringFiles, boolean migratingMaterials) throws Exception {
         CombinedScoringState state = new CombinedScoringState();
         List<TAiStageResult> stageRows = new ArrayList<>();
         if (stageResultMapper != null && task.getSubmissionId() != null) {
@@ -4067,6 +4181,7 @@ public class AiScoringService {
         }
         // Fallback to legacy TAiReport JSON if t_ai_stage_result has no rows yet (upgraded task)
         if (byStage.isEmpty()) {
+            if (migratingMaterials) return state;
             TAiReport priorReport = latestReportForRound(task);
             if (priorReport != null && task.getSubmissionId().equals(priorReport.getSubmissionId())) {
                 boolean rubricMatches = !hasText(priorReport.getRubricHash()) || rubricHash.equals(priorReport.getRubricHash());
@@ -4122,7 +4237,7 @@ public class AiScoringService {
             }
         }
         TAiStageResult aiRow = byStage.get(STAGE_AI_PROCESS);
-        if (canReuseStageRow(aiRow, task.getSubmissionId(), rubricHash, sourceHash, currentScope, scoringFiles)
+        if (!migratingMaterials && canReuseStageRow(aiRow, task.getSubmissionId(), rubricHash, sourceHash, currentScope, scoringFiles)
                 && isStageDone(aiRow.getStatus()) && hasText(aiRow.getResultJson())) {
             Map<String, Object> ai = objectMapper.readValue(aiRow.getResultJson(), new TypeReference<>() {});
             if (isValidAiProcessStageForReuse(ai, aiRow.getStatus(), fullRubricJson)) {

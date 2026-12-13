@@ -65,6 +65,14 @@ public class FileStorageService {
         fileMapper.insert(file);
     }
 
+    Path originalSubmissionZip(String fileUrl) throws IOException {
+        Path path = requiredCleanupPath(fileUrl);
+        if (!Files.isRegularFile(path) || Files.size(path) > MAX_SUBMISSION_ZIP_SIZE) {
+            throw BusinessException.badRequest("原始提交 ZIP 未找到或超过上传限制");
+        }
+        return path;
+    }
+
     public void discardSubmissionZip(TFile file) {
         discardStagedZip(Paths.get(file.getFileUrl()));
     }

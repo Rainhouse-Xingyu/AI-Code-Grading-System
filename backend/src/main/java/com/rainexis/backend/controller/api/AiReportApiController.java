@@ -124,21 +124,42 @@ public class AiReportApiController {
         int totalFiles = aiProcess.get("total_json_files") instanceof Number n ? n.intValue() : 0;
         int validFiles = aiProcess.get("valid_json_files") instanceof Number n ? n.intValue() : 0;
         int messageCount = aiProcess.get("message_count") instanceof Number n ? n.intValue() : 0;
+        int recordCount = aiProcess.get("record_count") instanceof Number n ? n.intValue() : messageCount;
+        List<Map<String, Object>> materials = new ArrayList<>();
+        Set<String> materialStatuses = new HashSet<>();
+        if (aiProcess.get("files") instanceof List<?> storedFiles) {
+            for (Object item : storedFiles) {
+                if (!(item instanceof Map<?, ?> file)) continue;
+                Map<String, Object> summary = new LinkedHashMap<>();
+                for (String key : List.of("path", "size", "encoding", "status", "valid_json", "record_count", "message_count", "conversation_preview", "evidence_omitted")) {
+                    if (file.containsKey(key)) summary.put(key, file.get(key));
+                }
+                materialStatuses.add(String.valueOf(file.get("status")));
+                materials.add(summary);
+            }
+        }
         boolean submitted = Boolean.TRUE.equals(aiProcess.get("submitted")) || totalFiles > 0;
         String status;
         String notice;
-        if (!submitted || totalFiles <= 0) {
-            status = "not_submitted";
-            notice = "未检测到 AI 交互记录，请核查原始材料及本作业的缺交评分规则";
+        if (Boolean.TRUE.equals(aiProcess.get("read_error"))) {
+            status = "read_error";
+            notice = "原始 ZIP 读取失败或已不可用，请检查附件存储";
+        } else if (!submitted || totalFiles <= 0) {
+            boolean scanned = aiProcess.get("parser_version") instanceof Number n && n.intValue() == 2;
+            status = scanned ? "not_submitted" : "uncertain";
+            notice = scanned ? "未检测到 AI 过程 JSON，请核对本作业的缺交规则" : "旧版识别结果无法确认缺交，请重新读取原始提交包";
+        } else if (validFiles <= 0 && materialStatuses.contains("too_large")) {
+            status = "too_large";
+            notice = "存在候选 JSON，但超过大小、深度或扫描限制";
         } else if (validFiles <= 0) {
             status = "corrupted";
             notice = "检测到 " + totalFiles + " 个 AI 交互 JSON 文件，但均无法解析，请核查原始材料";
-        } else if (validFiles < totalFiles || messageCount < 2) {
+        } else if (validFiles < totalFiles || recordCount == 0) {
             status = "incomplete";
-            notice = "检测到 " + totalFiles + " 个 AI 交互 JSON（可解析 " + validFiles + " 个，约 " + messageCount + " 条消息），交互记录可能不完整，请教师人工核查";
+            notice = "发现 " + totalFiles + " 个候选 JSON，已解析 " + validFiles + " 个，识别 " + recordCount + " 条过程记录，材料待核查";
         } else {
             status = "valid";
-            notice = "检测到 " + validFiles + " 个有效 AI 交互 JSON（约 " + messageCount + " 条消息），教师可查看对话证据";
+            notice = "解析 " + validFiles + " 个 AI 过程 JSON，识别 " + recordCount + " 条过程记录";
         }
         Map<String, Object> aiInteraction = new LinkedHashMap<>();
         aiInteraction.put("submitted", submitted);
@@ -147,7 +168,8 @@ public class AiReportApiController {
         aiInteraction.put("totalJsonFiles", totalFiles);
         aiInteraction.put("validJsonFiles", validFiles);
         aiInteraction.put("messageCount", messageCount);
-        aiInteraction.put("files", aiProcess.getOrDefault("files", List.of()));
+        aiInteraction.put("recordCount", recordCount);
+        aiInteraction.put("files", materials);
 
         TAssignment assignment = assignmentMapper.selectById(submission.getAssignmentId());
         String rubricJson = assignment == null ? null : assignment.getNormalizedRubricJson();

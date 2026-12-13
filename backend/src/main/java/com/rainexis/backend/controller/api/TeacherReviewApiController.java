@@ -117,6 +117,9 @@ public class TeacherReviewApiController {
         if ("failed".equals(report.getAiProcessStatus())) {
             throw BusinessException.conflict("请先重试失败的 AI 过程性应用评分");
         }
+        if (report.getAiProcessStatus() != null && !Set.of("success", "skipped").contains(report.getAiProcessStatus())) {
+            throw BusinessException.conflict("AI 过程性应用尚未评分完成，暂不能保存复核");
+        }
         if (request.aiReportId() != null && !request.aiReportId().equals(report.getId())) {
             throw BusinessException.conflict("评分报告已更新，请刷新后复核");
         }
